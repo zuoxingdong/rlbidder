@@ -135,70 +135,24 @@ def regression_report(
     }
 
 
-def log_distribution(
-    logger: Any,
-    data: torch.Tensor | np.ndarray,
-    name: str,
-    step: int,
-    context: dict[str, Any] | str,
-    bins: int = 64,
-    percentile_range: tuple[float, float] = (0.5, 99.5),
-) -> None:
-    """Log a histogram to Aim when available, otherwise emit a warning once.
-
-    Args:
-        logger: Lightning logger instance. Supported values are instances of
-            ``AimLogger`` or objects exposing ``experiment.track`` with Aim-like
-            semantics. Passing ``None`` disables logging.
-        data: Array-like payload (PyTorch tensors are converted to NumPy).
-        name: Name of the distribution metric (e.g., ``"critic/q_values"``).
-        step: Global step at which to record the metric.
-        context: Aim context dictionary or subset label.
-        bins: Number of histogram bins (default 64).
-        percentile_range: Percentiles used to bound the histogram range and
-            ignore outliers.
-    """
-    # No-op if logger is disabled or missing
-    if not logger:
-        return
-
-    # Attempt to import aim lazily to avoid hard dependency
-    aim_module = None
+def _metric_to_float(x: object) -> float | None:
+    """Safely convert a metric value (tensor or scalar) to float."""
+    if x is None:
+        return None
+    if isinstance(x, torch.Tensor):
+        if x.numel() != 1:
+            return None
+        x = x.detach()
+        if x.is_cuda:
+            x = x.cpu()
+        x = x.item()
     try:
-        import aim as aim_module  # type: ignore
-    except Exception:
-        aim_module = None
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    import math
 
-    # Only proceed for Aim logger. Prefer a type check; fallback to a duck-typed attribute check.
-    is_aim_logger = False
-    try:
-        from aim.pytorch_lightning import AimLogger  # local import to avoid hard dependency
-        is_aim_logger = isinstance(logger, AimLogger)
-    except Exception:
-        is_aim_logger = hasattr(logger, "experiment") and hasattr(getattr(logger, "experiment", None), "track")
-
-    if not is_aim_logger or aim_module is None:
-        return
-
-    if torch.is_tensor(data):
-        data = data.detach().cpu().numpy()
-
-    # Use percentile-bounded range to ignore extreme outliers
-    range_bounds = np.nanpercentile(data, percentile_range)
-
-    # Accept dict contexts passed by callers; otherwise wrap as subset
-    ctx = context if isinstance(context, dict) else {"subset": context}
-
-    # Create histogram with bounded range
-    histogram = np.histogram(data, bins=bins, range=range_bounds)
-
-    # Log histogram using Aim
-    logger.experiment.track(
-        aim_module.Distribution.from_histogram(*histogram),
-        name=name,
-        step=step,
-        context=ctx,
-    )
+    return v if math.isfinite(v) else None
 
 
 class CustomValidationCallback(L.Callback):
@@ -221,3 +175,79 @@ class CustomValidationCallback(L.Callback):
             else:
                 trainer.val_check_batch = self.val_check_interval
             self.last_interval_change = current_step
+
+
+class MultiObjectiveMonitorCallback(L.Callback):
+    """Multi-objective monitor callback for hyperparameter tuning.
+
+    Computes a scalar "mo_monitor" metric from two objectives that can be used
+    by ModelCheckpoint and EarlyStopping. Tracks the best (obj0, obj1) pair seen
+    during training based on this monitor.
+
+    Methods:
+        - "hypervolume": d0 * d1 where d_i = max(0, obj_i - ref_i)
+        - "weighted_sum": w0 * obj0 + w1 * obj1
+        - "maximin": min(w0 * obj0, w1 * obj1)
+    """
+
+    def __init__(
+        self,
+        obj0_key: str = "val/mean_returns",
+        obj1_key: str = "val/mean_score",
+        monitor_key: str = "val/mo_monitor",
+        method: str = "hypervolume",
+        ref0: float = 0.0,
+        ref1: float = 0.0,
+        w0: float = 1.0,
+        w1: float = 1.0,
+    ) -> None:
+        super().__init__()
+        self.obj0_key = obj0_key
+        self.obj1_key = obj1_key
+        self.monitor_key = monitor_key
+        self.method = method
+        self.ref0 = ref0
+        self.ref1 = ref1
+        self.w0 = w0
+        self.w1 = w1
+        self.has_best: bool = False
+        self.best_monitor: float = float("-inf")
+        self.best_obj0: float = float("nan")
+        self.best_obj1: float = float("nan")
+        self.best_step: int = -1
+
+    def on_fit_start(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
+        self.has_best = False
+        self.best_monitor = float("-inf")
+        self.best_obj0 = float("nan")
+        self.best_obj1 = float("nan")
+        self.best_step = -1
+
+    def on_validation_end(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
+        metrics = trainer.callback_metrics
+        obj0 = _metric_to_float(metrics.get(self.obj0_key))
+        obj1 = _metric_to_float(metrics.get(self.obj1_key))
+        if obj0 is None or obj1 is None:
+            trainer.callback_metrics[self.monitor_key] = torch.tensor(-1e18, device=pl_module.device)
+            return
+        if self.method == "hypervolume":
+            d0 = max(0.0, obj0 - self.ref0)
+            d1 = max(0.0, obj1 - self.ref1)
+            monitor = d0 * d1
+        elif self.method == "maximin":
+            monitor = min(self.w0 * obj0, self.w1 * obj1)
+        else:
+            monitor = self.w0 * obj0 + self.w1 * obj1
+        monitor_t = torch.tensor(float(monitor), dtype=torch.float32, device=pl_module.device)
+        trainer.callback_metrics[self.monitor_key] = monitor_t
+        step = int(getattr(trainer, "global_step", -1))
+        if (not self.has_best) or (monitor > self.best_monitor):
+            self.has_best = True
+            self.best_monitor = float(monitor)
+            self.best_obj0 = float(obj0)
+            self.best_obj1 = float(obj1)
+            self.best_step = step
+
+    def best_values(self) -> tuple[float, float] | None:
+        """Return the best (obj0, obj1) pair seen, or None if no valid pair recorded."""
+        return (self.best_obj0, self.best_obj1) if self.has_best else None

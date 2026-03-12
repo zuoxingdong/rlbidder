@@ -25,7 +25,7 @@ from rlbidder.models.optim import (
 from rlbidder.models.transformers import DecisionTransformer as BaseDecisionTransformer
 from rlbidder.models.transformers import DTInferenceBuffer
 from rlbidder.models.utils import extract_state_features, masked_mean
-from rlbidder.utils import log_distribution, regression_report
+from rlbidder.utils import regression_report
 
 
 class GAVEDecisionTransformer(BaseDecisionTransformer):
@@ -454,41 +454,14 @@ class GAVEModel(L.LightningModule):
                     **log_args,
                 )
 
-                # Prepare flattened/filtered tensors for distribution logging
-                beta_flat = beta_preds.detach().cpu().numpy().reshape(-1)[flat_mask]
-                bc_logprob_flat = bc_logprob.detach().cpu().numpy().reshape(-1)[flat_mask]
-                bc_logprob_explored_flat = bc_logprob_explored.detach().cpu().numpy().reshape(-1)[flat_mask]
+                # Additional stats
                 rtg_values_flat = rtg_values.detach().cpu().numpy().reshape(-1)[flat_mask]
                 rtg_values_explored_flat = rtg_values_explored.detach().cpu().numpy().reshape(-1)[flat_mask]
-                wo_flat = wo.detach().cpu().numpy().reshape(-1)[flat_mask]
                 target_rtgs_flat = target_rtgs.detach().cpu().numpy().reshape(-1)[flat_mask]
+                wo_flat = wo.detach().cpu().numpy().reshape(-1)[flat_mask]
+                beta_flat = beta_preds.detach().cpu().numpy().reshape(-1)[flat_mask]
                 mu_flat = action_mean.detach().cpu().numpy().reshape(-1, action_dim)[flat_mask]
                 std_flat = action_std.detach().cpu().numpy().reshape(-1, action_dim)[flat_mask]
-
-                distributions = [
-                    ("actor", "pred_actions_raw", pred_actions_raw),
-                    ("actor", "mu", mu_flat),
-                    ("actor", "std", std_flat),
-                    ("actor", "beta", beta_flat),
-                    ("actor", "explore_action_diff_raw", explore_action_diff_raw.squeeze(-1)),
-                    ("actor", "bc_logprob", bc_logprob_flat),
-                    ("actor", "bc_logprob_explored", bc_logprob_explored_flat),
-                    ("value", "rtg_values", rtg_values_flat),
-                    ("value", "rtg_values_explored", rtg_values_explored_flat),
-                    ("exploration", "wo", wo_flat),
-                ]
-                for name, group, data in distributions:
-                    log_distribution(
-                        logger=self.logger,
-                        data=data,
-                        name=name,
-                        step=self.global_step,
-                        context={"group": group},
-                        percentile_range=(5, 95),
-                    )
-
-                # Additional stats
-                # Compute RTG gap statistics (explored - predicted)
                 rtg_gap_flat = (rtg_values_explored_flat - rtg_values_flat)
 
                 self.log_dict(

@@ -27,7 +27,6 @@ from rlbidder.models.optim import (
 )
 from rlbidder.models.transformers import DecisionTransformer, DTInferenceBuffer
 from rlbidder.models.utils import extract_state_features, masked_mean
-from rlbidder.utils import log_distribution
 
 
 class QTransformer(nn.Module):
@@ -441,23 +440,6 @@ class GASModel(L.LightningModule):
                     },
                     **log_args,
                 )
-
-                # Distribution logging with contexts via a compact loop
-                distributions = [
-                    ("value", "Vs", valid_vs.detach().cpu().numpy()),
-                    ("critic", "Qs", valid_qs.detach().cpu().numpy()),
-                    ("critic", "td_targets", valid_td.detach().cpu().numpy()),
-                    ("value", "Advs", valid_advs.detach().cpu().numpy()),
-                ]
-                for name, group, data in distributions:
-                    log_distribution(
-                        logger=self.logger,
-                        data=data,
-                        name=name,
-                        step=self.global_step,
-                        context={"group": group},
-                        percentile_range=(5, 95),
-                    )
 
     def validation_step(self, batch: Any, batch_idx: int) -> None:
         # No-op: ensure validation loop runs so on_validation_epoch_end is called

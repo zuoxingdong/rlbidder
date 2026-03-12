@@ -22,7 +22,7 @@ from rlbidder.models.optim import (
 )
 from rlbidder.models.transformers import DecisionTransformer, DTInferenceBuffer
 from rlbidder.models.utils import extract_state_features, masked_mean
-from rlbidder.utils import log_distribution, regression_report
+from rlbidder.utils import regression_report
 
 
 class DTModel(L.LightningModule):
@@ -268,22 +268,6 @@ class DTModel(L.LightningModule):
                     ),
                     **log_args,
                 )
-
-                # Distribution logging with contexts
-                distributions = [
-                    ("actor", "pred_actions_raw", pred_actions_raw),
-                    ("actor", "mu", mu),
-                    ("actor", "std", std_vals),
-                ]
-                for name, group, data in distributions:
-                    log_distribution(
-                        logger=self.logger,
-                        data=data,
-                        name=name,
-                        step=self.global_step,
-                        context={"group": group},
-                        percentile_range=(5, 95),
-                    )
 
                 # Additional raw-scale stats
                 self.log_dict(

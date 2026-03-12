@@ -26,7 +26,7 @@ from rlbidder.models.optim import (
     fix_global_step_for_multi_optimizers,
 )
 from rlbidder.models.utils import extract_state_features, grad_total_norm
-from rlbidder.utils import log_distribution, regression_report
+from rlbidder.utils import regression_report
 
 
 class CQLModel(L.LightningModule):
@@ -566,28 +566,6 @@ class CQLModel(L.LightningModule):
                     if key in actor_extra_info:
                         log_dict[f"train/{key}"] = float(actor_extra_info[key])
                 self.log_dict(log_dict, **log_args)
-
-                # Distribution logging with contexts
-                distributions = [
-                    ("critic", "qf_values", critic_extra_info["qf_values"].detach().cpu().numpy()),
-                    ("critic", "target_q", critic_extra_info["target_q"].detach().cpu().numpy()),
-                    ("critic", "cql_qs_ood", critic_extra_info["cql_qs_ood"].detach().cpu().numpy()),
-                    ("critic", "cql_cat_qs", critic_extra_info["cql_cat_qs"].detach().cpu().numpy()),
-                    ("actor", "pi_actions", actor_extra_info["pi_actions"].detach().cpu().numpy()),
-                    ("actor", "pi_logprobs", actor_extra_info["pi_logprobs"].detach().cpu().numpy()),
-                    ("actor", "bc_logprob", actor_extra_info["bc_logprob"].detach().cpu().numpy()),
-                    ("actor", "pred_actions_raw", pred_actions_raw),
-                    ("actor", "raw_action_diff", raw_action_diff),
-                ]
-                for name, group, data in distributions:
-                    log_distribution(
-                        logger=self.logger,
-                        data=data,
-                        name=name,
-                        step=self.global_step,
-                        context={"group": group},
-                        percentile_range=(5, 95),
-                    )
 
     def validation_step(self, batch: Any, batch_idx: int) -> None:
         # No-op: ensure validation loop runs so on_validation_epoch_end is called
