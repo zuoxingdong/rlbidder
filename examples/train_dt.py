@@ -4,7 +4,7 @@ import logging
 
 import draccus
 import lightning as L
-from aim.pytorch_lightning import AimLogger
+from rlbidder.trackio_logger import TrackioLogger
 from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
 try:
     from lightning.pytorch.callbacks import RichModelSummary
@@ -91,7 +91,7 @@ class TrainConfig:
     accelerator: str = "gpu"
     devices: int | str | list[int] = 1
     log_every_n_steps: int = 1_000
-    enable_aim_logger: bool = True
+    enable_trackio_logger: bool = True
 
 @dataclass
 class Config:
@@ -173,13 +173,9 @@ def main(
         strict=cfg.early_stopping_cfg.strict,
     )
 
-    # Conditionally create Aim logger
-    logger = False  # set False to disable logger
-    if cfg.train_cfg.enable_aim_logger:
-        logger = AimLogger(
-            experiment="dt",
-            context_prefixes=dict(subset={"train": "train/", "val": "val/", "test": "test/"}),
-        )
+    logger = False
+    if cfg.train_cfg.enable_trackio_logger:
+        logger = TrackioLogger(project="rlbidder", experiment="dt")
 
     # Custom validation callback for initial steps
     custom_validation_callback = CustomValidationCallback(

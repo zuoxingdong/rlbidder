@@ -15,7 +15,7 @@ from rlbidder.constants import DEFAULT_SEED, NUM_TICKS
 from rlbidder.evaluation import summarize_agent_scores
 from rlbidder.models.networks import init_trunc_normal
 from rlbidder.models.utils import extract_state_features
-from rlbidder.utils import log_distribution, regression_report
+from rlbidder.utils import regression_report
 
 
 class Actor(nn.Module):
@@ -109,14 +109,6 @@ class BCModel(L.LightningModule):
                         prefix="train/raw_action/",
                     ),
                     **log_args,
-                )
-
-                log_distribution(
-                    logger=self.logger,
-                    data=pred_actions_raw,
-                    name="pred_actions_raw",
-                    step=self.global_step,
-                    context={"subset": "train"},
                 )
 
                 # Log some statistics
