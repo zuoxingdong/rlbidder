@@ -42,8 +42,8 @@ def load_delivery_period_auction_data(
     logger.debug("Calculating number of advertisers and timesteps...")
     num_advertisers, num_timesteps = (
         lf.select(
-            pl.col("advertiserNumber").approx_n_unique(),
-            pl.col("timeStepIndex").approx_n_unique(),
+            pl.col("advertiserNumber").n_unique(),
+            pl.col("timeStepIndex").n_unique(),
         )
         .collect()
         .to_numpy()
