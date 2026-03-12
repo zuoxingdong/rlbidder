@@ -6,7 +6,11 @@ from typing import Literal
 import draccus
 from rlbidder.constants import CAMPAIGN_KEYS, NUM_TICKS, STATE_COLS
 from rlbidder.data.io import display_file_summary
-from rlbidder.data.preprocess import create_training_data_for_all_periods, create_training_data_for_all_trajectories
+from rlbidder.data.preprocess import (
+    create_training_data_for_all_periods,
+    create_training_data_for_all_trajectories,
+    create_training_data_from_recovered_ticks,
+)
 from rlbidder.utils import configure_logging
 
 logger = logging.getLogger(__name__)
@@ -16,8 +20,10 @@ logger.addHandler(logging.NullHandler())
 @dataclass
 class Config:
     data_dir: Path = Path(__file__).parent.parent / "data"
-    mode: Literal["period", "trajectory"] = "trajectory"
+    mode: Literal["period", "trajectory", "recovered_tick"] = "trajectory"
     fix_post_done: bool = True
+    tick_subdir: str = "recovered_ticks"
+    """Subdirectory under data_dir containing tick-*.parquet (for mode=recovered_tick)."""
 
 
 @draccus.wrap()
@@ -38,8 +44,15 @@ def main(cfg: Config = Config()) -> None:
             state_dim=len(STATE_COLS),
             fix_post_done=cfg.fix_post_done,
         )
+    elif cfg.mode == "recovered_tick":
+        create_training_data_from_recovered_ticks(
+            tick_dir=cfg.data_dir / cfg.tick_subdir,
+            processed_dir=cfg.data_dir / "processed",
+            campaign_keys=CAMPAIGN_KEYS,
+            state_cols=STATE_COLS,
+        )
     else:
-        logger.error("Unknown mode: %s. Please choose 'period' or 'trajectory'.", cfg.mode)
+        logger.error("Unknown mode: %s. Choose 'period', 'trajectory', or 'recovered_tick'.", cfg.mode)
         return
 
     processed_dir = cfg.data_dir / "processed"

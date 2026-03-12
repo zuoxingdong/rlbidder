@@ -64,6 +64,7 @@ CPA_COMPLIANCE_RATIO_COL = "cpa_compliance_ratio"
 # File naming conventions
 # =========================================================================
 TRAIN_FILE_PREFIX = "train-traj-"
+TICK_FILE_PREFIX = "tick-"
 RAW_TRAJ_FILE_GLOB = "autoBidding_aigb*.parquet"
 PERIOD_FILE_PREFIX = "period-"
 EVAL_FILE_PREFIX = "eval-"
