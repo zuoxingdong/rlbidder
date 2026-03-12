@@ -84,8 +84,8 @@ def extract_state_features(
     # states has shape (num_advertisers, STATE_DIM)
     states = np.zeros((len(adv_indices), STATE_DIM), dtype=np.float32)
     
-    # Compute normalized time remaining
-    time_left = float(total_ticks - timeStepIndex) / total_ticks
+    # Compute normalized time remaining: ranges from 1.0 (tick 0) to 0.0 (last tick)
+    time_left = float(total_ticks - 1 - timeStepIndex) / (total_ticks - 1)
     # Compute budget_left as a vector for all advertisers handled by this agent
     budget_left = np.divide(
         remaining_budget, 
