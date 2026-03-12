@@ -3,6 +3,7 @@ from typing import Any, Self
 
 import numpy as np
 from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.compose import ColumnTransformer
 from sklearn.utils.validation import FLOAT_DTYPES, check_array, check_is_fitted
 
 
@@ -131,6 +132,157 @@ class Log1pTransformer(BaseEstimator, TransformerMixin):
         return self.fit(X, y).transform(X)
 
 
+class LogTransformer(BaseEstimator, TransformerMixin):
+    """Sklearn-compatible transformer for log transform on non-negative inputs.
+
+    Applies: log(max(x, floor) + eps). Supports floor="auto" which learns
+    a per-feature floor from quantiles during fit.
+
+    Parameters
+    ----------
+    eps : float
+        Small epsilon added before log to prevent -inf.
+    floor : float | str | None
+        Static floor value, "auto" to learn from data, or None for 0.
+    floor_quantile : float
+        Quantile used when floor="auto".
+    min_floor : float
+        Minimum floor value (safety bound for auto mode).
+    """
+
+    def __init__(
+        self,
+        eps: float = 1e-8,
+        *,
+        floor: float | str | None = 0.0,
+        floor_quantile: float = 0.01,
+        min_floor: float = 1e-8,
+    ) -> None:
+        self.eps = float(eps)
+        self.floor = floor
+        self.floor_quantile = float(floor_quantile)
+        self.min_floor = float(min_floor)
+
+    def fit(self, X: np.ndarray, y: Any | None = None) -> Self:
+        X = check_array(X, copy=False, dtype=FLOAT_DTYPES, ensure_all_finite=True)
+        if self.eps <= 0:
+            raise ValueError("eps must be > 0.")
+        if self.floor is not None and self.floor != "auto" and float(self.floor) < 0:
+            raise ValueError("floor must be >= 0, 'auto', or None.")
+        if not (0.0 < self.floor_quantile < 1.0):
+            raise ValueError("floor_quantile must be in (0, 1).")
+        if self.min_floor <= 0:
+            raise ValueError("min_floor must be > 0.")
+        if np.any(X < 0):
+            raise ValueError("LogTransformer input contains negative values.")
+        if self.floor == "auto":
+            quantile_floor = np.quantile(X.astype(np.float64), self.floor_quantile, axis=0)
+            self.floor_ = np.maximum(quantile_floor, self.min_floor)
+        elif self.floor is None:
+            self.floor_ = 0.0
+        else:
+            self.floor_ = float(self.floor)
+        self.n_features_in_ = X.shape[1]
+        self.is_fitted_ = True
+        return self
+
+    def transform(self, X: np.ndarray) -> np.ndarray:
+        check_is_fitted(self, ("is_fitted_", "n_features_in_", "floor_"))
+        X = check_array(X, copy=False, dtype=FLOAT_DTYPES, ensure_all_finite=True)
+        if X.shape[1] != self.n_features_in_:
+            raise ValueError(f"X has {X.shape[1]} features, expected {self.n_features_in_}.")
+        if np.any(X < 0):
+            raise ValueError("LogTransformer input contains negative values.")
+        X = np.maximum(X, self.floor_)
+        return np.log(X + self.eps)
+
+    def inverse_transform(self, X: np.ndarray) -> np.ndarray:
+        check_is_fitted(self, ("is_fitted_", "n_features_in_"))
+        X = check_array(X, copy=False, dtype=FLOAT_DTYPES, ensure_all_finite=True)
+        if X.shape[1] != self.n_features_in_:
+            raise ValueError(f"X has {X.shape[1]} features, expected {self.n_features_in_}.")
+        return np.clip(np.exp(X) - self.eps, 0, None)
+
+    def fit_transform(self, X: np.ndarray, y: Any | None = None) -> np.ndarray:
+        return self.fit(X, y).transform(X)
+
+
+class LogProbTransformer(LogTransformer):
+    """Convenience wrapper: LogTransformer with floor="auto"."""
+
+    def __init__(
+        self,
+        eps: float = 1e-8,
+        floor: float | str = "auto",
+        floor_quantile: float = 0.01,
+        min_floor: float = 1e-8,
+    ) -> None:
+        super().__init__(eps=eps, floor=floor, floor_quantile=floor_quantile, min_floor=min_floor)
+
+
+class MedianDivTransformer(BaseEstimator, TransformerMixin):
+    """Divide by per-feature median (learned during fit).
+
+    Parameters
+    ----------
+    eps : float
+        Numerical safety epsilon.
+    ignore_nonpositive : bool
+        If True, compute median using only strictly positive values.
+    min_median : float
+        Lower bound for learned median to avoid division by near-zero.
+    """
+
+    def __init__(
+        self,
+        eps: float = float(np.finfo(np.float32).eps),
+        *,
+        ignore_nonpositive: bool = True,
+        min_median: float = 1e-12,
+    ) -> None:
+        self.eps = float(eps)
+        self.ignore_nonpositive = bool(ignore_nonpositive)
+        self.min_median = float(min_median)
+
+    def fit(self, X: np.ndarray, y: Any | None = None) -> Self:
+        X = check_array(X, copy=False, dtype=FLOAT_DTYPES, ensure_all_finite=True)
+        if self.min_median <= 0:
+            raise ValueError("min_median must be > 0.")
+        if self.eps <= 0:
+            raise ValueError("eps must be > 0.")
+        medians: list[float] = []
+        for j in range(X.shape[1]):
+            col = X[:, j]
+            if self.ignore_nonpositive:
+                col = col[col > 0]
+            if col.size == 0:
+                raise ValueError(
+                    "MedianDivTransformer.fit found no positive values for at least one feature."
+                )
+            medians.append(max(float(np.median(col)), self.min_median))
+        self.median_ = np.asarray(medians, dtype=np.float64)
+        self.n_features_in_ = X.shape[1]
+        self.is_fitted_ = True
+        return self
+
+    def transform(self, X: np.ndarray) -> np.ndarray:
+        check_is_fitted(self, ("is_fitted_", "n_features_in_", "median_"))
+        X = check_array(X, copy=False, dtype=FLOAT_DTYPES, ensure_all_finite=True)
+        if X.shape[1] != self.n_features_in_:
+            raise ValueError(f"X has {X.shape[1]} features, expected {self.n_features_in_}.")
+        return X / self.median_
+
+    def inverse_transform(self, X: np.ndarray) -> np.ndarray:
+        check_is_fitted(self, ("is_fitted_", "n_features_in_", "median_"))
+        X = check_array(X, copy=False, dtype=FLOAT_DTYPES, ensure_all_finite=True)
+        if X.shape[1] != self.n_features_in_:
+            raise ValueError(f"X has {X.shape[1]} features, expected {self.n_features_in_}.")
+        return X * self.median_
+
+    def fit_transform(self, X: np.ndarray, y: Any | None = None) -> np.ndarray:
+        return self.fit(X, y).transform(X)
+
+
 class AffineTransformer(BaseEstimator, TransformerMixin):
     """
     Sklearn-compatible transformer for general affine transformation: X * scale + bias.
@@ -233,6 +385,58 @@ class SymlogTransformer(BaseEstimator, TransformerMixin):
         return self.fit(X, y).transform(X)
 
 
+def _smooth_clip(x: np.ndarray, clip: float = 3.0) -> np.ndarray:
+    """Smooth clipping: f(x) = x / sqrt(1 + (x/clip)^2) -> outputs in (-clip, clip)."""
+    x = np.asarray(x, dtype=np.float64)
+    s = x / clip
+    return x / np.sqrt(1.0 + s * s)
+
+
+def _smooth_clip_inv(y: np.ndarray, clip: float = 3.0, eps: float = 1e-6) -> np.ndarray:
+    """Inverse of smooth clip: x = y / sqrt(1 - (y/clip)^2) for |y| < clip."""
+    y = np.asarray(y, dtype=np.float64)
+    lim = clip - eps
+    y = np.clip(y, -lim, lim)
+    s = y / clip
+    return y / np.sqrt(1.0 - s * s)
+
+
+class SmoothClipTransformer(BaseEstimator, TransformerMixin):
+    """RealMLP-style smooth clipping: f(x) = x / sqrt(1 + (x/clip)^2).
+
+    Smoothly bounds output to (-clip, clip) while preserving gradients.
+
+    Reference: https://arxiv.org/abs/2407.04491
+    """
+
+    def __init__(self, clip: float = 3.0, eps: float = 1e-6) -> None:
+        self.clip = float(clip)
+        self.eps = float(eps)
+
+    def fit(self, X: np.ndarray, y: Any | None = None) -> Self:
+        X = check_array(X, copy=False, dtype=FLOAT_DTYPES, ensure_all_finite=True)
+        if self.clip <= 0:
+            raise ValueError("clip must be > 0.")
+        self.n_features_in_ = X.shape[1]
+        self.is_fitted_ = True
+        return self
+
+    def transform(self, X: np.ndarray) -> np.ndarray:
+        check_is_fitted(self, ("is_fitted_", "n_features_in_"))
+        X = check_array(X, copy=False, dtype=FLOAT_DTYPES, ensure_all_finite=True)
+        if X.shape[1] != self.n_features_in_:
+            raise ValueError(f"X has {X.shape[1]} features, expected {self.n_features_in_}.")
+        return _smooth_clip(X, clip=self.clip)
+
+    def inverse_transform(self, X: np.ndarray) -> np.ndarray:
+        check_is_fitted(self, ("is_fitted_", "n_features_in_"))
+        X = check_array(X, copy=False, dtype=FLOAT_DTYPES, ensure_all_finite=True)
+        return _smooth_clip_inv(X, clip=self.clip, eps=self.eps)
+
+    def fit_transform(self, X: np.ndarray, y: Any | None = None) -> np.ndarray:
+        return self.fit(X, y).transform(X)
+
+
 class FeatureWiseJitter(BaseEstimator, TransformerMixin):
     """
     Randomly jitters each feature in each sample during training only.
@@ -259,13 +463,19 @@ class FeatureWiseJitter(BaseEstimator, TransformerMixin):
         Whether to copy X before adding noise.
     min_gap_clip : float, default 1e-4
         Minimum value to clip the computed minimum gaps.
+    max_jitter_ratio : float | None, default None
+        If set, cap jitter_scale_ so it never exceeds this fraction of
+        the feature range (max - min).  Prevents excessively large jitter
+        on features with tiny min-gaps but large ranges.
 
     Attributes
     ----------
     min_gap_ : np.ndarray of shape (n_features,)
         Smallest positive difference per feature (0 for constant features).
     jitter_scale_ : np.ndarray of shape (n_features,)
-        scale_factor * min_gap_.
+        scale_factor * min_gap_, optionally capped by max_jitter_ratio.
+    feature_range_ : np.ndarray of shape (n_features,)
+        Per-feature range (max - min). Only set when max_jitter_ratio is not None.
     """
 
     def __init__(
@@ -275,12 +485,14 @@ class FeatureWiseJitter(BaseEstimator, TransformerMixin):
         random_state: int | np.random.Generator | None = None,
         copy: bool = True,
         min_gap_clip: float = 1e-4,
+        max_jitter_ratio: float | None = None,
     ) -> None:
         self.scale_factor = float(scale_factor)
         self.distribution = distribution
         self.random_state = random_state
         self.copy = bool(copy)
         self.min_gap_clip = float(min_gap_clip)
+        self.max_jitter_ratio = max_jitter_ratio
 
         self._rng_ = np.random.Generator(np.random.PCG64(self.random_state))
 
@@ -299,7 +511,15 @@ class FeatureWiseJitter(BaseEstimator, TransformerMixin):
                 min_gap[j] = 0.0
 
         self.min_gap_ = min_gap.clip(min=self.min_gap_clip)
-        self.jitter_scale_ = self.scale_factor * self.min_gap_
+        jitter_scale = self.scale_factor * self.min_gap_
+
+        if self.max_jitter_ratio is not None:
+            self.feature_range_ = X.max(axis=0) - X.min(axis=0)
+            safe_range = np.maximum(self.feature_range_, np.finfo(X.dtype).eps)
+            ratio_cap = self.max_jitter_ratio * safe_range
+            jitter_scale = np.minimum(jitter_scale, ratio_cap)
+
+        self.jitter_scale_ = jitter_scale
         return self
 
     def _add_noise(self, X: np.ndarray) -> np.ndarray:
@@ -363,8 +583,68 @@ class ReturnScaledRewardTransformer(BaseEstimator, TransformerMixin):
         X = (X - self.reward_bias) / self.reward_scale
         X = X * (self.return_std + self.eps)
         return X
-    
+
     def fit_transform(self, X: np.ndarray, y: Any | None = None) -> np.ndarray:
         return self.fit(X, y).transform(X)
 
 
+class OrderPreservingColumnTransformer(BaseEstimator, TransformerMixin):
+    """Wraps sklearn ColumnTransformer to preserve original column order.
+
+    ColumnTransformer reorders columns: [transformed_cols, passthrough_cols].
+    This wrapper restores the original column positions after transformation.
+    Implements manual inverse_transform that works with any sklearn version.
+
+    Parameters
+    ----------
+    transformers : list of (name, transformer, columns) tuples
+        Same format as sklearn.compose.ColumnTransformer.
+    remainder : {'drop', 'passthrough'}, default='passthrough'
+        How to handle columns not specified in transformers.
+    """
+
+    def __init__(self, transformers: list, remainder: str = 'passthrough') -> None:
+        self.transformers = transformers
+        self.remainder = remainder
+
+    def fit(self, X: np.ndarray, y: Any | None = None) -> Self:
+        X = np.asarray(X)
+        self.n_features_in_ = X.shape[1]
+        self.ct_ = ColumnTransformer(transformers=self.transformers, remainder=self.remainder)
+        self.ct_.fit(X, y)
+        self.transformer_cols_: dict[str, list[int]] = {}
+        output_indices: list[int] = []
+        for name, trans, cols in self.transformers:
+            cols_list = list(cols) if hasattr(cols, '__iter__') and not isinstance(cols, str) else [cols]
+            self.transformer_cols_[name] = cols_list
+            output_indices.extend(cols_list)
+        if self.remainder == 'passthrough':
+            all_transformed = set(output_indices)
+            self.passthrough_cols_ = [i for i in range(self.n_features_in_) if i not in all_transformed]
+            output_indices.extend(self.passthrough_cols_)
+        else:
+            self.passthrough_cols_ = []
+        self.inverse_perm_ = np.argsort(output_indices)
+        self.forward_perm_ = np.array(output_indices)
+        return self
+
+    def transform(self, X: np.ndarray) -> np.ndarray:
+        X_transformed = self.ct_.transform(X)
+        return X_transformed[:, self.inverse_perm_]
+
+    def inverse_transform(self, X: np.ndarray) -> np.ndarray:
+        X = np.asarray(X, dtype=np.float64)
+        n_samples = X.shape[0]
+        X_inv = np.zeros((n_samples, self.n_features_in_), dtype=np.float64)
+        for name, trans, cols in self.transformers:
+            cols_list = self.transformer_cols_[name]
+            X_subset = X[:, cols_list]
+            X_inv_subset = trans.inverse_transform(X_subset) if hasattr(trans, 'inverse_transform') else X_subset
+            for local_idx, col_idx in enumerate(cols_list):
+                X_inv[:, col_idx] = X_inv_subset[:, local_idx]
+        for col_idx in self.passthrough_cols_:
+            X_inv[:, col_idx] = X[:, col_idx]
+        return X_inv
+
+    def fit_transform(self, X: np.ndarray, y: Any | None = None) -> np.ndarray:
+        return self.fit(X, y).transform(X)

@@ -24,13 +24,19 @@ from rlbidder.data.scalers import (
     BaseScaler,
     TanhTransformer,
     Log1pTransformer,
+    LogTransformer,
+    LogProbTransformer,
+    MedianDivTransformer,
     AffineTransformer,
     ClipTransformer,
     WinsorizerTransformer,
     SymlogTransformer,
+    SmoothClipTransformer,
     FeatureWiseJitter,
     ReturnScaledRewardTransformer,
+    OrderPreservingColumnTransformer,
 )
+from rlbidder.data.validation import validate_no_nulls_polars, validate_no_nulls_numpy
 
 __all__ = [
     # data modules
@@ -60,12 +66,20 @@ __all__ = [
     "BaseScaler",
     "TanhTransformer",
     "Log1pTransformer",
+    "LogTransformer",
+    "LogProbTransformer",
+    "MedianDivTransformer",
     "AffineTransformer",
     "ClipTransformer",
     "WinsorizerTransformer",
     "SymlogTransformer",
+    "SmoothClipTransformer",
     "FeatureWiseJitter",
     "ReturnScaledRewardTransformer",
+    "OrderPreservingColumnTransformer",
+    # validation
+    "validate_no_nulls_polars",
+    "validate_no_nulls_numpy",
     # io
     "display_file_summary",
 ]
