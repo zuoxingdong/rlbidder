@@ -20,6 +20,7 @@ from rlbidder.constants import (
     DONE_COL,
     CPA_COMPLIANCE_RATIO_COL,
     TRAIN_FILE_PREFIX,
+    TICK_FILE_PREFIX,
     RAW_TRAJ_FILE_GLOB,
     PERIOD_FILE_PREFIX,
     EVAL_FILE_PREFIX,
@@ -163,7 +164,7 @@ def aggregate_time_step_stats(
                 .then(1)
                 .otherwise(0)
             ),
-            timeleft=((timeStepIndexNum - pl.col("timeStepIndex").first()) / timeStepIndexNum),
+            timeleft=((timeStepIndexNum - 1 - pl.col("timeStepIndex").first()) / (timeStepIndexNum - 1)),
             bgtleft=(
                 pl.when(pl.col("budget") > 0)
                 .then(pl.col("remainingBudget") / pl.col("budget"))
@@ -472,6 +473,292 @@ def calculate_cpa_compliance_metrics(lf: pl.LazyFrame) -> pl.LazyFrame:
             )
         )
     )
+
+
+_STATE_IDX = {
+    "timeleft": 0,
+    "bgtleft": 1,
+    "avg_bid_all": 2,
+    "avg_bid_last_3": 3,
+    "avg_leastWinningCost_all": 4,
+    "avg_pValue_all": 5,
+    "avg_conversionAction_all": 6,
+    "avg_xi_all": 7,
+    "avg_leastWinningCost_last_3": 8,
+    "avg_pValue_last_3": 9,
+    "avg_conversionAction_last_3": 10,
+    "avg_xi_last_3": 11,
+    "pValue_mean": 12,
+    "timeStepIndex_volume": 13,
+    "last_3_timeStepIndexs_volume": 14,
+    "historical_volume": 15,
+    "cpa_compliance_ratio": 16,
+}
+
+_CUMULATIVE_MEAN_FEATURES = {
+    "bid_mean": _STATE_IDX["avg_bid_all"],
+    "leastWinningCost_mean": _STATE_IDX["avg_leastWinningCost_all"],
+    "pValue_mean_tick": _STATE_IDX["avg_pValue_all"],
+    "conversionAction_mean": _STATE_IDX["avg_conversionAction_all"],
+    "xi_mean": _STATE_IDX["avg_xi_all"],
+}
+
+
+def recover_tick_features(
+    raw_dir: str | Path,
+    output_dir: str | Path,
+    campaign_keys: list[str],
+    state_dim: int = 16,
+    fix_post_done: bool = True,
+) -> None:
+    """Recover per-tick features directly from raw trajectory parquet files.
+
+    The raw AuctionNet trajectory dataset stores an aggregated 16-element
+    state vector as a tuple string.  Features like ``avg_bid_all`` are
+    cumulative means over previous ticks (shifted by 1).  This function
+    parses those strings, inverts the cumulative-mean aggregation, and
+    writes flat tick-level parquet files that can later be fed into
+    ``create_training_data_from_recovered_ticks`` to build RL transitions.
+
+    Recovery formula (for non-terminal ticks):
+
+        ``x[t] = (t + 1) * next_state_all[t] - t * state_all[t]``
+
+    Terminal ticks (``done=1``) have a null ``next_state`` in the raw data,
+    so the per-tick value cannot be recovered and is filled with ``0.0``.
+    This is safe because ``add_rolling_features`` uses ``shift(1)``, so the
+    terminal tick's value never enters its own or any subsequent state vector.
+
+    Features recovered per tick:
+      - ``bid_mean``, ``leastWinningCost_mean``, ``conversionAction_mean``,
+        ``xi_mean``, ``pValue_mean_tick`` (from cumulative-mean inversion)
+      - ``pValue_mean`` (current-tick value, ``state[12]``)
+      - ``timeStepIndex_volume`` (current-tick value, ``state[13]``)
+      - ``remainingBudget`` (``state[1] * budget``)
+
+    Args:
+        raw_dir: Directory containing raw trajectory parquet files
+            matching ``RAW_TRAJ_FILE_GLOB`` (e.g. ``autoBidding_aigb*.parquet``).
+        output_dir: Directory to write recovered tick-level parquet files.
+        campaign_keys: Campaign identifier columns carried through.
+        state_dim: Number of elements in the original state tuple (default 16).
+        fix_post_done: If True, remove spurious post-done rows.
+    """
+    raw_dir = Path(raw_dir)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    for idx, parquet_file in enumerate(sorted(raw_dir.glob(RAW_TRAJ_FILE_GLOB))):
+        out_path = output_dir / f"{TICK_FILE_PREFIX}{idx}.parquet"
+        logger.info("Recovering tick features: %s -> %s", parquet_file, out_path)
+
+        lf = pl.scan_parquet(parquet_file)
+
+        lf = lf.rename({
+            "reward": "reward_sparse",
+            "reward_continuous": "reward_dense",
+        })
+
+        if fix_post_done:
+            lf = shift_truncate_post_done(lf, campaign_keys)
+
+        # next_state is null for terminal rows (done=1); fill with a
+        # dummy tuple string so parse_tuple_str_to_array doesn't choke.
+        # The actual values are ignored -- _recover_tick_features_from_df
+        # outputs NaN for terminal ticks.
+        dummy_tuple = "(" + ", ".join(["0.0"] * state_dim) + ")"
+        lf = lf.with_columns(
+            pl.col("next_state").fill_null(dummy_tuple)
+        )
+
+        lf = parse_tuple_str_to_array(lf, "state", state_dim)
+        lf = parse_tuple_str_to_array(lf, "next_state", state_dim)
+
+        df = lf.collect()
+        df = _recover_tick_features_from_df(df, campaign_keys)
+        df.write_parquet(out_path)
+
+    logger.info("All tick-level files written to: %s", output_dir)
+
+
+def _recover_tick_features_from_df(
+    df: pl.DataFrame,
+    campaign_keys: list[str],
+) -> pl.DataFrame:
+    """Invert aggregated state vectors to per-tick feature columns.
+
+    Works on raw trajectory data where ``next_state`` is null for terminal
+    rows (``done=1``).  Non-recoverable terminal-tick features are filled
+    with ``0.0`` (they do not affect rolling/cumulative state features
+    because ``add_rolling_features`` uses ``shift(1)``).
+    """
+    is_terminal = pl.col("done") == 1
+    t_col = pl.col("timeStepIndex").cast(pl.Float64)
+
+    cum_mean_exprs: list[pl.Expr] = []
+    for feat_name, state_idx in _CUMULATIVE_MEAN_FEATURES.items():
+        ns_all = pl.col("next_state").arr.get(state_idx)
+        s_all = pl.col("state").arr.get(state_idx)
+        # Terminal ticks have a dummy next_state (raw data is null).
+        # Fill with 0 so that add_rolling_features (which uses shift(1))
+        # is not affected -- the terminal tick's bid_mean etc. never
+        # enters its own state vector or any subsequent row's.
+        recovered = (
+            pl.when(is_terminal)
+            .then(pl.lit(0.0))
+            .otherwise((t_col + 1) * ns_all - t_col * s_all)
+            .alias(feat_name)
+        )
+        cum_mean_exprs.append(recovered)
+
+    cost_expr = (
+        pl.when(is_terminal)
+        .then(
+            pl.col("realAllCost")
+            - (1 - pl.col("state").arr.get(_STATE_IDX["bgtleft"])) * pl.col("budget")
+        )
+        .otherwise(
+            (
+                pl.col("state").arr.get(_STATE_IDX["bgtleft"])
+                - pl.col("next_state").arr.get(_STATE_IDX["bgtleft"])
+            )
+            * pl.col("budget")
+        )
+        .alias("cost")
+    )
+
+    return df.with_columns(
+        *cum_mean_exprs,
+        cost_expr,
+        pl.col("state").arr.get(_STATE_IDX["pValue_mean"]).alias("pValue_mean"),
+        pl.col("state").arr.get(_STATE_IDX["timeStepIndex_volume"]).alias("timeStepIndex_volume"),
+        (pl.col("state").arr.get(_STATE_IDX["bgtleft"]) * pl.col("budget")).alias("remainingBudget"),
+        timeleft=pl.col("state").arr.get(_STATE_IDX["timeleft"]),
+        bgtleft=pl.col("state").arr.get(_STATE_IDX["bgtleft"]),
+        # Preserve original raw state so the transition builder can
+        # use it directly (avoids rare inconsistencies in the original
+        # simulator data between avg_*_all and avg_*_last_3).
+        raw_state=pl.col("state"),
+    ).select(
+        campaign_keys
+        + [
+            "timeStepIndex",
+            "realAllCost",
+            "realAllConversion",
+            "bid_mean",
+            "leastWinningCost_mean",
+            "conversionAction_mean",
+            "xi_mean",
+            "pValue_mean",
+            "pValue_mean_tick",
+            "timeStepIndex_volume",
+            "remainingBudget",
+            "timeleft",
+            "bgtleft",
+            "action",
+            "reward_sparse",
+            "reward_dense",
+            "cost",
+            "done",
+            "raw_state",
+        ]
+    )
+
+
+def create_training_data_from_recovered_ticks(
+    tick_dir: str | Path,
+    processed_dir: str | Path,
+    campaign_keys: list[str],
+    state_cols: list[str],
+) -> None:
+    """Build RL transition data from recovered tick-level parquet files.
+
+    Takes tick-level files (``tick-*.parquet``) produced by
+    ``recover_tick_features`` and constructs ``state`` / ``next_state``
+    transition arrays with ``cpa_compliance_ratio`` appended -- producing
+    output identical to ``create_training_data_for_all_trajectories``.
+
+    The original 16-element state vector (carried through in
+    ``raw_state``) is used directly so that the output matches the
+    legacy trajectory path exactly.
+
+    Args:
+        tick_dir: Directory containing ``tick-*.parquet`` files.
+        processed_dir: Output directory for the transition parquet files.
+        campaign_keys: Campaign identifier columns.
+        state_cols: Ordered list of column names to pack into the state vector
+            (unused in the current implementation but kept for API parity with
+            the period pipeline and future ``state_universe`` integration).
+    """
+    tick_dir = Path(tick_dir)
+    processed_dir = Path(processed_dir)
+    processed_dir.mkdir(parents=True, exist_ok=True)
+
+    for parquet_file in sorted(tick_dir.glob(f"{TICK_FILE_PREFIX}*.parquet")):
+        out_path = processed_dir / parquet_file.name.replace(TICK_FILE_PREFIX, TRAIN_FILE_PREFIX)
+        logger.info("Building transitions from ticks: %s -> %s", parquet_file, out_path)
+
+        lf = (
+            pl.scan_parquet(parquet_file)
+            .sort(campaign_keys + ["timeStepIndex"])
+        )
+
+        # The raw_state column carries the original 16-element state
+        # vector from the simulator.  Use it directly as the state,
+        # and build next_state by shifting within each campaign.
+        lf = lf.with_columns(
+            state=pl.col("raw_state"),
+            next_state=(
+                pl.col("raw_state")
+                .shift(-1)
+                .over(campaign_keys)
+            ),
+        )
+
+        # For done=1, fill next_state with state (matching trajectory pipeline)
+        lf = lf.with_columns(
+            next_state=pl.when(pl.col("done") == 1)
+            .then(pl.col("state"))
+            .otherwise(pl.col("next_state"))
+        )
+
+        lf = lf.select(
+            campaign_keys
+            + [
+                "timeStepIndex",
+                "state",
+                "reward_sparse",
+                "reward_dense",
+                "cost",
+                "action",
+                "next_state",
+                "done",
+            ]
+        )
+
+        lf = (
+            calculate_cpa_compliance_metrics(lf)
+            .with_columns(
+                state=pl.concat_arr(
+                    "state",
+                    (
+                        pl.col("cpa_compliance_ratio")
+                        .shift(1, fill_value=0)
+                        .over(
+                            ["deliveryPeriodIndex", "advertiserNumber"],
+                            order_by="timeStepIndex",
+                            descending=False,
+                        )
+                    ),
+                ),
+                next_state=pl.concat_arr("next_state", "cpa_compliance_ratio"),
+            )
+        )
+
+        lf_final = lf.sort(campaign_keys + [TIME_STEP_COL])
+        lf_final.sink_parquet(out_path, lazy=False, mkdir=True)
+
+    logger.info("All transition files written to: %s", processed_dir)
 
 
 def create_training_data_for_all_trajectories(

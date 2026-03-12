@@ -192,8 +192,12 @@ python scripts/convert_csv_to_parquet.py --raw_data_dir=data/raw
 # Build evaluation-period parquet files
 python scripts/build_eval_dataset.py --data_dir=data
 
-# Create training transitions (trajectory format for offline RL)
+# Create training transitions (choose ONE of the two modes below)
+# Option A – directly from raw trajectory (pre-aggregated state)
 python scripts/build_transition_dataset.py --data_dir=data --mode=trajectory
+# Option B – from recovered tick-level data (recommended, extensible)
+python scripts/recover_tick_features.py --data_dir=data
+python scripts/build_transition_dataset.py --data_dir=data --mode=recovered_tick
 
 # Fit scalers for state, action, and reward normalization
 python scripts/scale_transitions.py --data_dir=data --output_dir=scaled_transitions
