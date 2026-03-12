@@ -235,28 +235,36 @@ class SymlogTransformer(BaseEstimator, TransformerMixin):
 
 class FeatureWiseJitter(BaseEstimator, TransformerMixin):
     """
-    Randomly jitters each feature in each sample.
-    For each feature j, jitter scale = scale_factor * (min positive gap of unique sorted values in feature j).
-    If a feature is constant, its jitter scale is 0.
+    Randomly jitters each feature in each sample during training only.
+
+    Jitter is applied exclusively via ``fit_transform`` (training time).
+    Standalone ``transform`` calls (inference / test time) are deterministic
+    pass-throughs so that the same input always produces the same output.
+
+    For each feature j, jitter scale = scale_factor * (min positive gap of
+    unique sorted values in feature j).  If a feature is constant, its jitter
+    scale is 0.
 
     Parameters
-    - scale_factor: float, default 0.5
+    ----------
+    scale_factor : float, default 0.5
         Multiplier applied to the per-feature smallest positive gap.
-    - distribution: {'uniform','normal'}, default 'uniform'
+    distribution : {'uniform', 'normal'}, default 'uniform'
         Jitter distribution per feature:
           * 'uniform': noise ~ U(-scale_j, +scale_j)
           * 'normal' : noise ~ N(0, scale_j)
-    - random_state: int | np.random.Generator | None, default None
+    random_state : int | np.random.Generator | None, default None
         Controls reproducibility.
-    - copy: bool, default True
+    copy : bool, default True
         Whether to copy X before adding noise.
-    - min_gap_clip: float, default 1e-4
+    min_gap_clip : float, default 1e-4
         Minimum value to clip the computed minimum gaps.
 
     Attributes
-    - min_gap_: np.ndarray of shape (n_features,)
+    ----------
+    min_gap_ : np.ndarray of shape (n_features,)
         Smallest positive difference per feature (0 for constant features).
-    - jitter_scale_: np.ndarray of shape (n_features,)
+    jitter_scale_ : np.ndarray of shape (n_features,)
         scale_factor * min_gap_.
     """
 
@@ -285,7 +293,6 @@ class FeatureWiseJitter(BaseEstimator, TransformerMixin):
             u = np.unique(X[:, j])
             if u.size >= 2:
                 d = np.diff(u)
-                # strictly positive gaps (guard against floating noise)
                 d = d[d > 0]
                 min_gap[j] = d.min() if d.size else 0.0
             else:
@@ -295,28 +302,32 @@ class FeatureWiseJitter(BaseEstimator, TransformerMixin):
         self.jitter_scale_ = self.scale_factor * self.min_gap_
         return self
 
-    def transform(self, X: np.ndarray) -> np.ndarray:
-        check_is_fitted(self, ("jitter_scale_", "_rng_"))
-        X = check_array(X, copy=self.copy, dtype=FLOAT_DTYPES, ensure_all_finite=True)
+    def _add_noise(self, X: np.ndarray) -> np.ndarray:
+        """Add jitter noise to X (in-place). Only called during fit_transform."""
         N, D = X.shape
-        if D != self.jitter_scale_.shape[0]:
-            raise ValueError(f"X has {D} features, expected {self.jitter_scale_.shape[0]}.")
-
-        scales = self.jitter_scale_[None, :]  # shape (1, D)
+        scales = self.jitter_scale_[None, :]  # (1, D)
         if self.distribution == "uniform":
-            # noise in [-scale, +scale]
             noise = (self._rng_.random((N, D)) * 2.0 - 1.0) * scales
         elif self.distribution == "normal":
-            # std = scale
             noise = self._rng_.standard_normal((N, D)) * scales
         else:
             raise ValueError("distribution must be 'uniform' or 'normal'.")
-
         X += noise
         return X
 
+    def transform(self, X: np.ndarray) -> np.ndarray:
+        """Deterministic pass-through (no noise at inference time)."""
+        check_is_fitted(self, ("jitter_scale_",))
+        X = check_array(X, copy=self.copy, dtype=FLOAT_DTYPES, ensure_all_finite=True)
+        return X
+
+    def fit_transform(self, X: np.ndarray, y: Any | None = None) -> np.ndarray:
+        """Fit and apply jitter noise (training time only)."""
+        self.fit(X, y)
+        X = check_array(X, copy=self.copy, dtype=FLOAT_DTYPES, ensure_all_finite=True)
+        return self._add_noise(X)
+
     def inverse_transform(self, X: np.ndarray) -> np.ndarray:
-        # Not invertible; return input unchanged (consistent with non-invertible noise transforms).
         X = check_array(X, copy=self.copy, dtype=FLOAT_DTYPES, ensure_all_finite=True)
         return X
 
