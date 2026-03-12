@@ -285,7 +285,7 @@ Each module handles a specific aspect of the RL bidding pipeline:
 | 🎯 `rlbidder.evaluation` | Multi-agent evaluation and metrics | `ParallelOnlineCampaignEvaluator`, `OnlineCampaignEvaluator` |
 | 🧠 `rlbidder.models` | Neural network building blocks | `StochasticActor`, `EnsembledQNetwork`, `NormalHead`, `HLGaussLoss` |
 | 📊 `rlbidder.viz` | Interactive dashboards and analytics | `create_campaign_dashboard`, `create_market_dashboard`, `plot_rliable_metrics` |
-| 🛠️ `rlbidder.utils` | Utilities and helpers | `set_seed`, `log_distribution`, `regression_report` |
+| 🛠️ `rlbidder.utils` | Utilities and helpers | `set_seed`, `regression_report`, `_metric_to_float` |
 
 ---
 
