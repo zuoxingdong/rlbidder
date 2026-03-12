@@ -1,16 +1,3 @@
-"""Scale offline RL transitions with feature-group-aware state scaler.
-
-State scaler — three groups:
-- Context (bounded [0,1]): clip to [0, 1]
-- Probability (pValue features): clip [0,1] → log(auto) → RobustScaler → SmoothClip
-- Positive (everything else): log1p → SmoothClip
-
-Action scaler (biased_softplus): Clip → Winsorize → RobustScaler(no-center, scale-only).
-Reward: return-based scaling (Hsu et al., 2020).
-
-No random jitter. No QuantileTransformer.
-"""
-
 import logging
 from dataclasses import dataclass
 from pathlib import Path
