@@ -30,6 +30,7 @@ from rlbidder.constants import (
     MIN_REMAINING_BUDGET,
 )
 from rlbidder.evaluation import (  # noqa: E402
+    OfflineCampaignEvaluator,
     OnlineCampaignEvaluator,
     ParallelOnlineCampaignEvaluator,
 )
@@ -60,10 +61,10 @@ class AgentConfig:
 class EvaluationConfig:
     """Configuration for the evaluation process"""
     data_dir: str = str(PROJECT_ROOT / "data")
-    evaluator_type: str = "ParallelOnlineCampaignEvaluator"  # Options: OnlineCampaignEvaluator, ParallelOnlineCampaignEvaluator
+    evaluator_type: str = "ParallelOnlineCampaignEvaluator"  # Options: OnlineCampaignEvaluator, ParallelOnlineCampaignEvaluator, OfflineCampaignEvaluator
     min_remaining_budget: float = MIN_REMAINING_BUDGET
     verbose: bool = True
-    delivery_period_indices: list[int] = field(default_factory=lambda: [7, 8])
+    delivery_period_indices: list[int] = field(default_factory=lambda: [14, 15])
     budget_ratio: Optional[float] = 1.0
     cpa_ratio: Optional[float] = 1.0
     num_seeds: int = DEFAULT_NUM_EVAL_SEEDS
@@ -201,8 +202,10 @@ def create_agent_config(cfg: AgentConfig) -> tuple[type, str, dict[str, Any], di
         raise ValueError(f"Unknown agent_class: {cfg.agent_class}")
 
 
-def create_evaluator(cfg: EvaluationConfig) -> OnlineCampaignEvaluator | ParallelOnlineCampaignEvaluator:
-    """Create the appropriate evaluator based on configuration"""
+def create_evaluator(
+    cfg: EvaluationConfig,
+) -> OnlineCampaignEvaluator | ParallelOnlineCampaignEvaluator | OfflineCampaignEvaluator:
+    """Create the appropriate evaluator based on configuration."""
     data_dir = Path(cfg.data_dir)
     
     if cfg.evaluator_type == "OnlineCampaignEvaluator":
@@ -221,6 +224,16 @@ def create_evaluator(cfg: EvaluationConfig) -> OnlineCampaignEvaluator | Paralle
             min_remaining_budget=cfg.min_remaining_budget,
             verbose=cfg.verbose,
         )
+    elif cfg.evaluator_type == "OfflineCampaignEvaluator":
+        return OfflineCampaignEvaluator(
+            data_dir=data_dir / "processed",
+            min_remaining_budget=cfg.min_remaining_budget,
+            delivery_period_indices=cfg.delivery_period_indices,
+            base_seed=cfg.base_seed,
+            num_seeds=cfg.num_seeds,
+            cache_dir=(Path(cfg.cache_dir) if cfg.cache_dir is not None else None),
+            verbose=cfg.verbose,
+        )
     else:
         raise ValueError(f"Unknown evaluator_type: {cfg.evaluator_type}")
 
@@ -236,11 +249,15 @@ def main(cfg: Config = Config()) -> None:
     
     # Create evaluator
     evaluator = create_evaluator(cfg.evaluation)
+    is_offline = cfg.evaluation.evaluator_type == "OfflineCampaignEvaluator"
     
     # Create agent and competitor configurations
     agent_config = create_agent_config(cfg.agent)
-    all_agent_configs = get_baseline_agent_configs(seed=cfg.evaluation.baseline_agents_seed)
-    logger.info("Loaded %s baseline competitor agents", len(all_agent_configs))
+    if not is_offline:
+        all_agent_configs = get_baseline_agent_configs(seed=cfg.evaluation.baseline_agents_seed)
+        logger.info("Loaded %s baseline competitor agents", len(all_agent_configs))
+    else:
+        logger.info("Offline mode: single-agent evaluation (no competitor agents)")
     
     # Generate seeds for reproducible evaluation
     seeds = generate_seeds(cfg.evaluation.base_seed, cfg.evaluation.num_seeds)
@@ -253,17 +270,24 @@ def main(cfg: Config = Config()) -> None:
     logger.info("Evaluating agent: %s", agent_config[1])
     
     try:
-        df_campaign_reports, df_agent_summaries, auction_histories, agents = evaluator.evaluate(
-            control_agent_configs=agent_config,
-            all_agent_configs=all_agent_configs,
-            delivery_period_indices=cfg.evaluation.delivery_period_indices,
-            budget_ratio=cfg.evaluation.budget_ratio,
-            cpa_ratio=cfg.evaluation.cpa_ratio,
-            seeds=seeds,
-            num_workers=cfg.evaluation.num_workers,
-            chunksize=cfg.evaluation.chunksize,
-            cache_dir=(Path(cfg.evaluation.cache_dir) if cfg.evaluation.cache_dir is not None else None),
-        )
+        if is_offline:
+            df_campaign_reports, df_agent_summaries, auction_histories, agents = evaluator.evaluate(
+                control_agent_configs=agent_config,
+                budget_ratio=cfg.evaluation.budget_ratio,
+                cpa_ratio=cfg.evaluation.cpa_ratio,
+            )
+        else:
+            df_campaign_reports, df_agent_summaries, auction_histories, agents = evaluator.evaluate(
+                control_agent_configs=agent_config,
+                all_agent_configs=all_agent_configs,
+                delivery_period_indices=cfg.evaluation.delivery_period_indices,
+                budget_ratio=cfg.evaluation.budget_ratio,
+                cpa_ratio=cfg.evaluation.cpa_ratio,
+                seeds=seeds,
+                num_workers=cfg.evaluation.num_workers,
+                chunksize=cfg.evaluation.chunksize,
+                cache_dir=(Path(cfg.evaluation.cache_dir) if cfg.evaluation.cache_dir is not None else None),
+            )
         
         # Construct output filename with key configuration details
         agent_name = agent_config[1]
