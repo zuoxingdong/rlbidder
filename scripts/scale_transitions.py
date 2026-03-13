@@ -12,7 +12,7 @@ from rlbidder.constants import (
     CAMPAIGN_KEYS,
     REWARD_DENSE_COL,
     REWARD_SPARSE_COL,
-    STATE_COLS_WITH_CPA_COMPLIANCE_RATIO,
+    STATE_COLS,
     TIME_STEP_COL,
     TRAIN_FILE_PREFIX,
 )
@@ -25,40 +25,28 @@ from rlbidder.data.scalers import (
     OrderPreservingColumnTransformer,
     ReturnScaledRewardTransformer,
     SmoothClipTransformer,
+    SymlogTransformer,
     WinsorizerTransformer,
 )
 from rlbidder.data.validation import validate_no_nulls_polars
+from rlbidder.state_universe.config import DEFAULT_CONFIG, get_scaler_index_groups
 from rlbidder.utils import configure_logging
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
 
 # ============================================================================
-# Feature index groups for the 17-dim odev state
-# (hard-coded; will be replaced by state_universe once integrated)
-#
-# Three categories:
-#   context  — bounded [0, 1]: timeleft, bgtleft
-#   prob     — pValue features (bounded probabilities)
-#   positive — all other non-negative features (bids, costs, ratios, counts)
+# Feature index groups — derived from state_universe config
 # ============================================================================
-_COLS = STATE_COLS_WITH_CPA_COMPLIANCE_RATIO
-_COL_IDX = {name: i for i, name in enumerate(_COLS)}
+_COLS = STATE_COLS
+_IDX_GROUPS = get_scaler_index_groups(DEFAULT_CONFIG)
 
-CONTEXT_INDICES: list[int] = [
-    _COL_IDX["timeleft"],
-    _COL_IDX["bgtleft"],
-]
-
-PROB_INDICES: list[int] = [
-    _COL_IDX["avg_pValue_all"],
-    _COL_IDX["avg_pValue_last_3"],
-    _COL_IDX["pValue_mean"],
-]
-
+CONTEXT_INDICES: list[int] = _IDX_GROUPS["TIME_BUDGET_INDICES"]
+PROB_INDICES: list[int] = _IDX_GROUPS["PROB_POSITIVE_INDICES"]
 POSITIVE_INDICES: list[int] = sorted(
-    set(range(len(_COLS))) - set(CONTEXT_INDICES) - set(PROB_INDICES)
+    _IDX_GROUPS["POSITIVE_NON_PROB_INDICES"] + _IDX_GROUPS["CPA_COMPLIANCE_RATIO_INDEX"]
 )
+TREND_INDICES: list[int] = _IDX_GROUPS["TREND_SIGNED_INDICES"]
 
 
 def _verify_index_groups(state_dim: int) -> None:
@@ -67,6 +55,7 @@ def _verify_index_groups(state_dim: int) -> None:
         "context": set(CONTEXT_INDICES),
         "prob": set(PROB_INDICES),
         "positive": set(POSITIVE_INDICES),
+        "trend": set(TREND_INDICES),
     }
     union = set().union(*groups.values())
     if union != set(range(state_dim)):
@@ -129,12 +118,27 @@ def main(cfg: Config = Config()) -> None:
         ("smooth_clip", SmoothClipTransformer(clip=3.5)),
     ])
 
+    trend_pipeline = Pipeline([
+        ("symlog", SymlogTransformer(eps=1e-8)),
+        ("robust_no_center", RobustScaler(
+            with_centering=True,
+            with_scaling=False,
+            quantile_range=(13.0, 81.0),
+            unit_variance=False,
+        )),
+        ("smooth_clip", SmoothClipTransformer(clip=3.5)),
+    ])
+
+    scaler_specs: list[tuple[str, Pipeline, list[int]]] = [
+        ("context", context_pipeline, CONTEXT_INDICES),
+        ("prob", prob_pipeline, PROB_INDICES),
+        ("positive", positive_pipeline, POSITIVE_INDICES),
+    ]
+    if TREND_INDICES:
+        scaler_specs.append(("trend", trend_pipeline, TREND_INDICES))
+
     state_scaler = OrderPreservingColumnTransformer(
-        [
-            ("context", context_pipeline, CONTEXT_INDICES),
-            ("prob", prob_pipeline, PROB_INDICES),
-            ("positive", positive_pipeline, POSITIVE_INDICES),
-        ],
+        scaler_specs,
         remainder="passthrough",
     )
 

@@ -10,7 +10,6 @@ from tqdm import tqdm
 
 from rlbidder.constants import (
     CAMPAIGN_KEYS,
-    ROLLING_WINDOW_LAST_K,
     STATE_ARRAY_COL,
     NEXT_STATE_ARRAY_COL,
     TIME_STEP_COL,
@@ -25,6 +24,15 @@ from rlbidder.constants import (
     PERIOD_FILE_PREFIX,
     EVAL_FILE_PREFIX,
     TRAIN_PERIOD_FILE_PREFIX,
+)
+from rlbidder.state_universe.builder import (
+    add_state_universe_feature_columns,
+    add_state_vector_column,
+)
+from rlbidder.state_universe.config import (
+    DEFAULT_CONFIG,
+    StateFeatureBuilderConfig,
+    StateUniverseConfig,
 )
 
 logger = logging.getLogger(__name__)
@@ -176,115 +184,45 @@ def aggregate_time_step_stats(
     return lf_stats
 
 
-def add_rolling_features(lf: pl.LazyFrame, campaign_keys: list[str]) -> pl.LazyFrame:
-    lf_rolling = (
-        lf
-        .sort(campaign_keys + ["timeStepIndex"])
-        .with_columns(
-            historical_volume=(
-                pl.col("timeStepIndex_volume")
-                .cum_sum()
-                .shift(1, fill_value=0)
-                .cast(pl.Float64)
-                .over(campaign_keys)
-            ),
-            last_3_timeStepIndexs_volume=(
-                pl.col("timeStepIndex_volume")
-                .rolling_sum(window_size=3, min_samples=1)
-                .shift(1, fill_value=0)
-                .cast(pl.Float64)
-                .over(campaign_keys)
-            ),
-            avg_bid_all=(
-                pl.col("bid_mean")
-                .cum_sum()
-                .truediv(pl.arange(1, pl.len() + 1))
-                .fill_nan(0).fill_null(0)  # Fill NaNs/Nulls after division, before shift
-                .shift(1, fill_value=0)
-                .over(campaign_keys)
-            ),
-            avg_leastWinningCost_all=(
-                pl.col("leastWinningCost_mean")
-                .cum_sum()
-                .truediv(pl.arange(1, pl.len() + 1))
-                .fill_nan(0).fill_null(0)  # Fill NaNs after division, before shift
-                .shift(1, fill_value=0)
-                .over(campaign_keys)
-            ),
-            avg_conversionAction_all=(
-                pl.col("conversionAction_mean")
-                .cum_sum()
-                .truediv(pl.arange(1, pl.len() + 1))
-                .fill_nan(0).fill_null(0)  # Fill NaNs after division, before shift
-                .shift(1, fill_value=0)
-                .over(campaign_keys)
-            ),
-            avg_xi_all=(
-                pl.col("xi_mean")
-                .cum_sum()
-                .truediv(pl.arange(1, pl.len() + 1))
-                .fill_nan(0).fill_null(0)  # Fill NaNs after division, before shift
-                .shift(1, fill_value=0)
-                .over(campaign_keys)
-            ),
-            avg_pValue_all=(
-                pl.col("pValue_mean")
-                .cum_sum()
-                .truediv(pl.arange(1, pl.len() + 1))
-                .fill_nan(0).fill_null(0)  # Fill NaNs after division, before shift
-                .shift(1, fill_value=0)
-                .over(campaign_keys)
-            ),
-            avg_bid_last_3=(
-                pl.col("bid_mean")
-                .rolling_mean(window_size=ROLLING_WINDOW_LAST_K, min_samples=1)
-                .shift(1, fill_value=0)
-                .over(campaign_keys)
-            ),
-            avg_leastWinningCost_last_3=(
-                pl.col("leastWinningCost_mean")
-                .rolling_mean(window_size=ROLLING_WINDOW_LAST_K, min_samples=1)
-                .shift(1, fill_value=0)
-                .over(campaign_keys)
-            ),
-            avg_conversionAction_last_3=(
-                pl.col("conversionAction_mean")
-                .rolling_mean(window_size=ROLLING_WINDOW_LAST_K, min_samples=1)
-                .shift(1, fill_value=0)
-                .over(campaign_keys)
-            ),
-            avg_xi_last_3=(
-                pl.col("xi_mean")
-                .rolling_mean(window_size=ROLLING_WINDOW_LAST_K, min_samples=1)
-                .shift(1, fill_value=0)
-                .over(campaign_keys)
-            ),
-            avg_pValue_last_3=(
-                pl.col("pValue_mean")
-                .rolling_mean(window_size=ROLLING_WINDOW_LAST_K, min_samples=1)
-                .shift(1, fill_value=0)
-                .over(campaign_keys)
-            ),
-        )
+def add_state_universe_columns(
+    lf: pl.LazyFrame,
+    campaign_keys: list[str],
+    config: StateUniverseConfig | None = None,
+) -> pl.LazyFrame:
+    """Add all state universe history columns using the op-based Polars builder."""
+    cfg = config or DEFAULT_CONFIG
+    builder_cfg = StateFeatureBuilderConfig(
+        group_cols=tuple(campaign_keys),
+        order_col="timeStepIndex",
+        ema_alpha=cfg.ema_alpha,
+        base_to_raw_col={bf.name: bf.raw_col for bf in cfg.base_features},
     )
-    return lf_rolling
+    return add_state_universe_feature_columns(
+        lf.sort(campaign_keys + ["timeStepIndex"]),
+        builder_cfg,
+        config=cfg,
+    )
 
 
-def build_state_column(lf: pl.LazyFrame, state_cols: list[str]) -> pl.LazyFrame:
-    return lf.with_columns(
-        **{STATE_ARRAY_COL: pl.concat_arr([pl.col(col) for col in state_cols])}
-    )
+def build_state_column(
+    lf: pl.LazyFrame,
+    config: StateUniverseConfig | None = None,
+) -> pl.LazyFrame:
+    """Pack state universe columns into a single array column."""
+    return add_state_vector_column(lf, col_name=STATE_ARRAY_COL, config=config)
 
 
 def build_next_state_column(
     lf: pl.LazyFrame,
-    state_cols: list[str],
     campaign_keys: list[str],
+    config: StateUniverseConfig | None = None,
 ) -> pl.LazyFrame:
+    """Build next_state by shifting each state column by -1 within campaign groups."""
+    cfg = config or DEFAULT_CONFIG
     return lf.with_columns(
         **{NEXT_STATE_ARRAY_COL: pl.concat_arr([
             pl.col(col).shift(-1, fill_value=0).over(campaign_keys)
-            for col in state_cols
+            for col in cfg.all_columns
         ])}
     )
     
@@ -304,74 +242,55 @@ def create_training_data_for_all_periods(
     raw_dir: str | Path,
     processed_dir: str | Path,
     campaign_keys: list[str],
-    state_cols: list[str],
     timeStepIndexNum: int,
 ) -> None:
-    """
-    Process all period parquet files in raw_dir and write processed training data to processed_dir.
-    """
-    # TODO: currently polars lazy sinks do not work, so we workaround with lazy=False
+    """Process all period parquet files in raw_dir and write processed training data."""
     raw_dir = Path(raw_dir)
     processed_dir = Path(processed_dir)
     processed_dir.mkdir(parents=True, exist_ok=True)
     period_indices = get_delivery_period_indices(raw_dir, prefix=PERIOD_FILE_PREFIX)
-    
+
     for period_idx in period_indices:
         parquet_file = raw_dir / f"{PERIOD_FILE_PREFIX}{period_idx}.parquet"
         out_path = processed_dir / f"{TRAIN_PERIOD_FILE_PREFIX}{period_idx}.parquet"
 
         logger.info("Processing file: %s -> Writing to: %s", parquet_file, out_path)
-        
+
         lf = pl.scan_parquet(parquet_file)
         lf = filter_campaign_data(lf, period_idx)
         lf = aggregate_time_step_stats(lf, campaign_keys, timeStepIndexNum)
-        lf = add_rolling_features(lf, campaign_keys)
+        lf = add_state_universe_columns(lf, campaign_keys)
 
-        # Compute per-timestep cost and CPA compliance, then append ratio to state/next_state
         lf = (
             lf
             .with_columns(
-                # next bgtleft within campaign for cost computation
                 next_bgtleft=pl.col("bgtleft").shift(-1).over(campaign_keys)
             )
             .with_columns(
                 cost=(
                     pl.when(pl.col("done") == 1)
-                    .then(
-                        # final step: reconcile with total cost
-                        pl.col("realAllCost") - (1 - pl.col("bgtleft")) * pl.col("budget")
-                    )
-                    .otherwise(
-                        # intermediate steps: delta of budget-left
-                        (pl.col("bgtleft") - pl.col("next_bgtleft")) * pl.col("budget")
-                    )
+                    .then(pl.col("realAllCost") - (1 - pl.col("bgtleft")) * pl.col("budget"))
+                    .otherwise((pl.col("bgtleft") - pl.col("next_bgtleft")) * pl.col("budget"))
                 ),
-                # align naming with trajectory pipeline
                 reward_sparse=pl.col("reward"),
                 reward_dense=pl.col("reward_continuous"),
             )
             .drop("next_bgtleft")
         )
 
-        lf = build_state_column(lf, state_cols)
-        lf = build_next_state_column(lf, state_cols, campaign_keys)
-        lf = lf.select(campaign_keys + ["timeStepIndex", "state", "reward_sparse", "reward_dense", "cost", "action", "next_state", "done"])
-
-        lf = (
-            calculate_cpa_compliance_metrics(lf)
-            .with_columns(
-                state=pl.concat_arr(
-                    "state",
-                    (
-                        pl.col("cpa_compliance_ratio")
-                        .shift(1, fill_value=0)
-                        .over(["deliveryPeriodIndex", "advertiserNumber"], order_by="timeStepIndex", descending=False)
-                    ),
-                ),
-                next_state=pl.concat_arr("next_state", "cpa_compliance_ratio"),
-            )
+        # CPA compliance ratio is a context feature computed from cumulative costs
+        lf = calculate_cpa_compliance_metrics(lf)
+        lf = lf.with_columns(
+            cpa_compliance_ratio=(
+                pl.col("cpa_compliance_ratio")
+                .shift(1, fill_value=0)
+                .over(["deliveryPeriodIndex", "advertiserNumber"], order_by="timeStepIndex", descending=False)
+            ),
         )
-        
+        lf = build_state_column(lf)
+        lf = build_next_state_column(lf, campaign_keys)
+        lf = lf.select(campaign_keys + ["timeStepIndex", "state", "reward_sparse", "reward_dense", "cost", "action", "next_state", "done", "cpa_compliance_ratio"])
+
         lf_final = lf.sort(campaign_keys + [TIME_STEP_COL])
         lf_final.sink_parquet(out_path, lazy=False, mkdir=True)
 
@@ -526,7 +445,7 @@ def recover_tick_features(
 
     Terminal ticks (``done=1``) have a null ``next_state`` in the raw data,
     so the per-tick value cannot be recovered and is filled with ``0.0``.
-    This is safe because ``add_rolling_features`` uses ``shift(1)``, so the
+    This is safe because the rolling feature ops use ``shift(1)``, so the
     terminal tick's value never enters its own or any subsequent state vector.
 
     Features recovered per tick:
@@ -590,7 +509,7 @@ def _recover_tick_features_from_df(
     Works on raw trajectory data where ``next_state`` is null for terminal
     rows (``done=1``).  Non-recoverable terminal-tick features are filled
     with ``0.0`` (they do not affect rolling/cumulative state features
-    because ``add_rolling_features`` uses ``shift(1)``).
+    because the rolling feature ops use ``shift(1)``).
     """
     is_terminal = pl.col("done") == 1
     t_col = pl.col("timeStepIndex").cast(pl.Float64)
@@ -600,8 +519,8 @@ def _recover_tick_features_from_df(
         ns_all = pl.col("next_state").arr.get(state_idx)
         s_all = pl.col("state").arr.get(state_idx)
         # Terminal ticks have a dummy next_state (raw data is null).
-        # Fill with 0 so that add_rolling_features (which uses shift(1))
-        # is not affected -- the terminal tick's bid_mean etc. never
+        # Fill with 0 so that the rolling feature ops (which use shift(1))
+        # are not affected -- the terminal tick's bid_mean etc. never
         # enters its own state vector or any subsequent row's.
         recovered = (
             pl.when(is_terminal)
@@ -669,26 +588,20 @@ def create_training_data_from_recovered_ticks(
     tick_dir: str | Path,
     processed_dir: str | Path,
     campaign_keys: list[str],
-    state_cols: list[str],
+    state_cols: list[str] | None = None,
 ) -> None:
     """Build RL transition data from recovered tick-level parquet files.
 
     Takes tick-level files (``tick-*.parquet``) produced by
     ``recover_tick_features`` and constructs ``state`` / ``next_state``
-    transition arrays with ``cpa_compliance_ratio`` appended -- producing
-    output identical to ``create_training_data_for_all_trajectories``.
-
-    The original 16-element state vector (carried through in
-    ``raw_state``) is used directly so that the output matches the
-    legacy trajectory path exactly.
+    transition arrays using the state universe op-based builder, producing
+    the canonical state_universe ordering consistent with online evaluation.
 
     Args:
         tick_dir: Directory containing ``tick-*.parquet`` files.
         processed_dir: Output directory for the transition parquet files.
         campaign_keys: Campaign identifier columns.
-        state_cols: Ordered list of column names to pack into the state vector
-            (unused in the current implementation but kept for API parity with
-            the period pipeline and future ``state_universe`` integration).
+        state_cols: Unused, kept for API compatibility.
     """
     tick_dir = Path(tick_dir)
     processed_dir = Path(processed_dir)
@@ -703,24 +616,25 @@ def create_training_data_from_recovered_ticks(
             .sort(campaign_keys + ["timeStepIndex"])
         )
 
-        # The raw_state column carries the original 16-element state
-        # vector from the simulator.  Use it directly as the state,
-        # and build next_state by shifting within each campaign.
+        # Compute state universe history features from recovered tick columns
+        lf = add_state_universe_columns(lf, campaign_keys)
+
+        # CPA compliance ratio
+        lf = calculate_cpa_compliance_metrics(lf)
         lf = lf.with_columns(
-            state=pl.col("raw_state"),
-            next_state=(
-                pl.col("raw_state")
-                .shift(-1)
-                .over(campaign_keys)
+            cpa_compliance_ratio=(
+                pl.col("cpa_compliance_ratio")
+                .shift(1, fill_value=0)
+                .over(
+                    ["deliveryPeriodIndex", "advertiserNumber"],
+                    order_by="timeStepIndex",
+                    descending=False,
+                )
             ),
         )
 
-        # For done=1, fill next_state with state (matching trajectory pipeline)
-        lf = lf.with_columns(
-            next_state=pl.when(pl.col("done") == 1)
-            .then(pl.col("state"))
-            .otherwise(pl.col("next_state"))
-        )
+        lf = build_state_column(lf)
+        lf = build_next_state_column(lf, campaign_keys)
 
         lf = lf.select(
             campaign_keys
@@ -733,26 +647,8 @@ def create_training_data_from_recovered_ticks(
                 "action",
                 "next_state",
                 "done",
+                "cpa_compliance_ratio",
             ]
-        )
-
-        lf = (
-            calculate_cpa_compliance_metrics(lf)
-            .with_columns(
-                state=pl.concat_arr(
-                    "state",
-                    (
-                        pl.col("cpa_compliance_ratio")
-                        .shift(1, fill_value=0)
-                        .over(
-                            ["deliveryPeriodIndex", "advertiserNumber"],
-                            order_by="timeStepIndex",
-                            descending=False,
-                        )
-                    ),
-                ),
-                next_state=pl.concat_arr("next_state", "cpa_compliance_ratio"),
-            )
         )
 
         lf_final = lf.sort(campaign_keys + [TIME_STEP_COL])
@@ -768,71 +664,12 @@ def create_training_data_for_all_trajectories(
     state_dim: int = 16,
     fix_post_done: bool = True,
 ) -> None:
-    # TODO: currently polars lazy sinks do not work, so we workaround with lazy=False
-    raw_dir = Path(raw_dir)
-    processed_dir = Path(processed_dir)
-    processed_dir.mkdir(parents=True, exist_ok=True)
-    for idx, parquet_file in enumerate(raw_dir.glob(RAW_TRAJ_FILE_GLOB)):
-        out_path = processed_dir / f"{TRAIN_FILE_PREFIX}{idx}.parquet"
-        logger.info("Processing file: %s -> Writing to: %s", parquet_file, out_path)
-        lf = pl.scan_parquet(parquet_file)
-        # Rename reward columns before selecting
-        lf = lf.rename({
-            "reward": "reward_sparse",
-            "reward_continuous": "reward_dense",
-        })
-
-        lf = parse_tuple_str_to_array(lf, "state", state_dim)
-        lf = parse_tuple_str_to_array(lf, "next_state", state_dim)
-
-        # Create cost column based on done status
-        lf = lf.with_columns(
-            cost=pl.when(pl.col("done") == 1)
-            .then(
-                # For done=1: cost_t = realAllCost - (1 - budget_left) * budget
-                # Assuming state[1] is budget_left ratio, so (1 - state[1]) gives spent ratio
-                pl.col("realAllCost") - (1 - pl.col("state")).arr.get(1) * pl.col("budget")
-            )
-            .otherwise(
-                # For done=0: cost_t = (budget_left_current - budget_left_next) * budget
-                (pl.col("state") - pl.col("next_state")).arr.get(1) * pl.col("budget")
-            )
-        )
-
-        lf = lf.select(campaign_keys + ["timeStepIndex", "state", "reward_sparse", "reward_dense", "cost", "action", "next_state", "done"])
-        
-        # For done=1, fill next_state with state (original data is null)
-        lf = lf.with_columns(
-            next_state=(
-                pl.when(pl.col("done") == 1)
-                .then(pl.col("state"))
-                .otherwise(pl.col("next_state"))
-            )
-        )
-        if fix_post_done:  # original data is not standard RL format, avoid spurious transitions
-            lf = shift_truncate_post_done(lf, campaign_keys)
-        # else:  # keep original (WARN: ~12% spurious transitions)
-
-        lf = (
-            calculate_cpa_compliance_metrics(lf)
-            .with_columns(
-                # NOTE: this reflect what happens AFTER the action in current timestep, so it becomes a part of state from second timestep
-                state=pl.concat_arr(
-                    "state", 
-                    (
-                        pl.col("cpa_compliance_ratio")
-                        .shift(1, fill_value=0)  # NOTE: initial cpa_compliance_ratio is always 0 as no action has been taken yet
-                        .over(["deliveryPeriodIndex", "advertiserNumber"], order_by="timeStepIndex", descending=False)
-                    )
-                ),
-                next_state=pl.concat_arr("next_state", "cpa_compliance_ratio"),
-            )
-        )
-        
-        lf_final = lf.sort(campaign_keys + ["timeStepIndex"])
-        lf_final.sink_parquet(out_path, lazy=False, mkdir=True)
-    
-    logger.info("All files processed.")
+    """Legacy trajectory mode — prefer ``recovered_tick`` for canonical state ordering."""
+    raise NotImplementedError(
+        "Trajectory mode is deprecated. Use mode='recovered_tick' via "
+        "create_training_data_from_recovered_ticks() which produces states "
+        "in canonical state_universe ordering."
+    )
 
 
 def fit_and_scale_offline_rl_transitions(
