@@ -27,13 +27,15 @@ from rlbidder.models.optim import (
 )
 from rlbidder.models.utils import extract_state_features, grad_total_norm
 from rlbidder.utils import regression_report
+from rlbidder.state_universe.processor import StateProcessor
+from rlbidder.state_universe.specs import get_state_spec
 
 
 class CQLModel(L.LightningModule):
     def __init__(
         self,
-        state_dim: int,
-        action_dim: int,
+        state_dim: int | None = None,
+        action_dim: int = 1,
         gamma: float = 0.99,
         tau: float = 0.005,
         reward_scale: float = 1.0,
@@ -65,13 +67,17 @@ class CQLModel(L.LightningModule):
         actor_grad_clip_norm: float = 1.0,
         critic_grad_clip_norm: float = 1.0,
         val_metric: str = "mean_score",
+        state_spec_name: str = "auctionnet_17",
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
+        spec = get_state_spec(state_spec_name)
+        self.state_processor = StateProcessor(spec)
+        active_dim = state_dim if state_dim is not None else self.state_processor.active_dim
 
         # Initialize networks
         self.actor = StochasticActor(
-            state_dim=state_dim,
+            state_dim=active_dim,
             action_dim=action_dim,
             hidden_sizes=actor_hidden_sizes,
             std_softplus_min=1e-2,
@@ -82,7 +88,7 @@ class CQLModel(L.LightningModule):
         self.actor.init_weights()
         # Distributional critic with HLGauss
         self.qf = EnsembledQNetwork(
-            state_dim=state_dim,
+            state_dim=active_dim,
             action_dim=action_dim,
             num_models=num_models,
             hidden_sizes=critic_hidden_sizes,
@@ -450,6 +456,8 @@ class CQLModel(L.LightningModule):
         fix_global_step_for_multi_optimizers(self.trainer, opt_alpha, opt_qf, opt_alpha_prime)
 
         states, actions, rewards, next_states, dones, cpa_compliance_ratios = batch
+        states = self.state_processor.process_training(states).spec_features
+        next_states = self.state_processor.process_training(next_states).spec_features
         # CPA-penalty reward shaping
         penalty = torch.where(
             cpa_compliance_ratios > 0,
@@ -583,7 +591,6 @@ class CQLModel(L.LightningModule):
                 "CQL",
                 {
                     "model": self,
-                    "state_dim": self.hparams.state_dim,
                 },
                 {},
             )
@@ -636,9 +643,8 @@ class CQLModel(L.LightningModule):
         if state.ndim != 2:
             raise ValueError(f"Expected state to be 2D, got {state.ndim}D.")
 
-        state = self.scalers["state_scaler"].transform(state)
-        state = torch.as_tensor(state, dtype=torch.float32, device=self.device)
-        mean, std = self.actor(state)
+        processed = self.state_processor.process_inference(state, device=self.device)
+        mean, std = self.actor(processed.spec_features)
         action = (
             BiasedSoftplusNormal(mean, std).deterministic_sample
             .detach().cpu().numpy()
@@ -648,14 +654,20 @@ class CQLModel(L.LightningModule):
 
     def on_fit_start(self) -> None:
         self.scalers = self.trainer.datamodule.scalers
+        self.state_processor.attach_scaler(self.scalers["state_scaler"])
 
     def on_save_checkpoint(self, checkpoint: dict) -> None:
         if self.scalers is None:
             raise ValueError("Scalers missing: fit or assign scalers before training to enable checkpoint saving.")
         checkpoint["scalers"] = self.scalers
+        checkpoint["state_processor_meta"] = self.state_processor.get_metadata()
 
     def on_load_checkpoint(self, checkpoint: dict) -> None:
         self.scalers = checkpoint["scalers"]
+        meta = checkpoint.get("state_processor_meta")
+        if meta is not None:
+            self.state_processor = StateProcessor.from_metadata(meta)
+        self.state_processor.attach_scaler(self.scalers["state_scaler"])
 
 
 class CQLBiddingAgent(BaseBiddingAgent):
@@ -671,7 +683,6 @@ class CQLBiddingAgent(BaseBiddingAgent):
         name: str = "CQL",
         model_dir: str | Path | None = None,
         checkpoint_file: str = "best.ckpt",
-        state_dim: int | None = None,
         model: CQLModel | None = None,
     ) -> None:
         super().__init__(adv_indicies, budget, cpa, category, name)
@@ -686,8 +697,6 @@ class CQLBiddingAgent(BaseBiddingAgent):
             self.model = CQLModel.load_from_checkpoint(
                 Path(model_dir) / checkpoint_file,
                 map_location=device,
-                state_dim=state_dim,
-                action_dim=1,
             )
         self.model.eval()
 

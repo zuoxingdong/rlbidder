@@ -12,7 +12,7 @@ import torch.optim as optim
 
 from rlbidder.agents.base import BaseBiddingAgent
 from rlbidder.agents.get_baseline_agent_configs import get_baseline_agent_configs
-from rlbidder.constants import DEFAULT_SEED, NUM_TICKS, STATE_DIM
+from rlbidder.constants import DEFAULT_SEED, NUM_TICKS
 from rlbidder.evaluation import summarize_agent_scores
 from rlbidder.models.distributions import BiasedSoftplusNormal
 from rlbidder.models.networks import LearnableScalar, NormalHead, init_trunc_normal
@@ -25,6 +25,8 @@ from rlbidder.models.optim import (
 from rlbidder.models.transformers import DecisionTransformer as BaseDecisionTransformer
 from rlbidder.models.transformers import DTInferenceBuffer
 from rlbidder.models.utils import extract_state_features, masked_mean
+from rlbidder.state_universe.processor import StateProcessor
+from rlbidder.state_universe.specs import get_state_spec
 from rlbidder.utils import regression_report
 
 
@@ -183,7 +185,7 @@ class GAVEDecisionTransformer(BaseDecisionTransformer):
 class GAVEModel(L.LightningModule):
     def __init__(
         self,
-        state_dim: int = STATE_DIM,
+        state_dim: int | None = None,
         action_dim: int = 1,
         seq_len: int = 20,
         episode_len: int = NUM_TICKS,
@@ -224,12 +226,17 @@ class GAVEModel(L.LightningModule):
         std_l2_coeff: float = 0.0001,
         val_metric: str = "mean_score",
         alpha_init_value: float = 0.5,
+        state_spec_name: str = "auctionnet_17",
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
-        
+
+        spec = get_state_spec(state_spec_name)
+        self.state_processor = StateProcessor(spec)
+        active_dim = state_dim if state_dim is not None else self.state_processor.active_dim
+
         self.model = GAVEDecisionTransformer(
-            state_dim=state_dim,
+            state_dim=active_dim,
             action_dim=action_dim,
             seq_len=seq_len,
             episode_len=episode_len,
@@ -313,6 +320,7 @@ class GAVEModel(L.LightningModule):
 
         # Unpack batch (align with OfflineDTDataModule as used by DT)
         states, actions, rewards, penalties, dones, rtgs, time_steps, mask = batch
+        states = self.state_processor.process_training(states).spec_features
         time_steps = time_steps.masked_fill(~mask.to(torch.bool), 0)  # mask out padding timesteps explicitly
 
         scaled_rtgs = rtgs / self.hparams.rtg_scale
@@ -567,15 +575,11 @@ class GAVEModel(L.LightningModule):
         if self.training:
             raise RuntimeError("Cannot call predict in training mode. Use model.eval() before inference.")
 
-        # Scale states using the scalers
-        batch_size, seq_len, state_dim = states.shape
-        states = (
-            self.scalers["state_scaler"]
-            .transform(states.reshape(-1, state_dim))
-            .reshape(batch_size, seq_len, state_dim)
-        )
-        states = states * mask[..., None]
-        
+        processed = self.state_processor.process_inference(states, device=self.device)
+        states = processed.spec_features
+        mask_t = torch.as_tensor(mask, dtype=torch.bool, device=self.device)
+        states = states * mask_t[..., None]
+
         # Scale actions similarly to states
         batch_size, seq_len, action_dim = actions.shape
         actions = (
@@ -584,15 +588,13 @@ class GAVEModel(L.LightningModule):
             .reshape(batch_size, seq_len, action_dim)
         )
         actions = actions * mask[..., None]
-        
-        
+
         # NOTE: do not use reward scaler as RTGs already been scaled in bidding step
 
-        states = torch.as_tensor(states, dtype=torch.float32, device=self.device)
         actions = torch.as_tensor(actions, dtype=torch.float32, device=self.device)
         rtgs = torch.as_tensor(rtgs, dtype=torch.float32, device=self.device)
         time_steps = torch.as_tensor(time_steps, dtype=torch.int64, device=self.device)
-        mask = torch.as_tensor(mask, dtype=torch.bool, device=self.device)
+        mask = mask_t
         
         pred_actions = self.model(
             states=states,
@@ -618,14 +620,20 @@ class GAVEModel(L.LightningModule):
 
     def on_fit_start(self) -> None:
         self.scalers = self.trainer.datamodule.scalers
+        self.state_processor.attach_scaler(self.scalers["state_scaler"])
 
     def on_save_checkpoint(self, checkpoint: dict) -> None:
         if self.scalers is None:
             raise ValueError("Scalers missing: fit or assign scalers before training to enable checkpoint saving.")
         checkpoint["scalers"] = self.scalers
+        checkpoint["state_processor_meta"] = self.state_processor.get_metadata()
 
     def on_load_checkpoint(self, checkpoint: dict) -> None:
         self.scalers = checkpoint["scalers"]
+        meta = checkpoint.get("state_processor_meta")
+        if meta is not None:
+            self.state_processor = StateProcessor.from_metadata(meta)
+        self.state_processor.attach_scaler(self.scalers["state_scaler"])
     
 
 class GAVEBiddingAgent(BaseBiddingAgent):
@@ -638,7 +646,6 @@ class GAVEBiddingAgent(BaseBiddingAgent):
         name: str = "GAVE",
         model_dir: str | Path | None = None,
         checkpoint_file: str = "best.ckpt",
-        state_dim: int | None = None,
         model: GAVEModel | None = None,
         target_rtg: float = 4.0,
     ) -> None:
@@ -654,8 +661,6 @@ class GAVEBiddingAgent(BaseBiddingAgent):
             self.model = GAVEModel.load_from_checkpoint(
                 Path(model_dir) / checkpoint_file,
                 map_location=device,
-                state_dim=state_dim,
-                action_dim=1,
             )
         self.model.eval()
         
@@ -665,7 +670,7 @@ class GAVEBiddingAgent(BaseBiddingAgent):
         """Reset sequence buffers for decision transformer inference (use DTInferenceBuffer)."""
         batch_size = self.num_advertisers
         seq_len = self.model.hparams.seq_len
-        state_dim = self.model.hparams.state_dim
+        state_dim = self.model.state_processor.state_dim
         action_dim = self.model.hparams.action_dim
 
         self.buffer = DTInferenceBuffer(

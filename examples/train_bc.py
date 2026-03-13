@@ -19,9 +19,11 @@ CURRENT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = CURRENT_DIR.parent
 
 from rlbidder.agents.bc import BCModel  # noqa: E402
-from rlbidder.constants import STATE_DIM, DEFAULT_SEED
+from rlbidder.constants import DEFAULT_SEED
 from rlbidder.data.data_module import OfflineDataModule  # noqa: E402
 from rlbidder.utils import CustomValidationCallback, get_progress_bar_callback, configure_logging  # noqa: E402
+
+DEFAULT_STATE_SPEC = "auctionnet_17"
 
 
 @dataclass
@@ -33,7 +35,7 @@ class DataConfig:
 
 @dataclass
 class ModelConfig:
-    state_dim: int = STATE_DIM
+    state_spec_name: str = DEFAULT_STATE_SPEC
     lr: float = 1e-4
     hidden_sizes: list[int] = field(default_factory=lambda: [512, 512, 512])
     val_metric: str = "mean_score"
@@ -94,10 +96,10 @@ def main(
     )
 
     model = BCModel(
-        state_dim=cfg.model_cfg.state_dim,
         lr=cfg.model_cfg.lr,
         hidden_sizes=cfg.model_cfg.hidden_sizes,
         val_metric=cfg.model_cfg.val_metric,
+        state_spec_name=cfg.model_cfg.state_spec_name,
     )
 
     checkpoint_callback = ModelCheckpoint(

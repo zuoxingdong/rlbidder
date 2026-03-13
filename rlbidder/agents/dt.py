@@ -10,7 +10,7 @@ import torch.optim as optim
 
 from rlbidder.agents.base import BaseBiddingAgent
 from rlbidder.agents.get_baseline_agent_configs import get_baseline_agent_configs
-from rlbidder.constants import DEFAULT_SEED, NUM_TICKS, STATE_DIM
+from rlbidder.constants import DEFAULT_SEED, NUM_TICKS
 from rlbidder.evaluation import summarize_agent_scores
 from rlbidder.models.distributions import BiasedSoftplusNormal
 from rlbidder.models.networks import LearnableScalar, NormalHead, init_trunc_normal
@@ -22,13 +22,15 @@ from rlbidder.models.optim import (
 )
 from rlbidder.models.transformers import DecisionTransformer, DTInferenceBuffer
 from rlbidder.models.utils import extract_state_features, masked_mean
+from rlbidder.state_universe.processor import StateProcessor
+from rlbidder.state_universe.specs import get_state_spec
 from rlbidder.utils import regression_report
 
 
 class DTModel(L.LightningModule):
     def __init__(
         self,
-        state_dim: int = STATE_DIM,
+        state_dim: int | None = None,
         action_dim: int = 1,
         seq_len: int = 20,
         episode_len: int = NUM_TICKS,
@@ -54,12 +56,17 @@ class DTModel(L.LightningModule):
         std_l2_coeff: float = 0.0001,
         bc_alpha: float = 0.1,
         val_metric: str = "mean_score",
+        state_spec_name: str = "auctionnet_17",
     ):
         super().__init__()
         self.save_hyperparameters()
-        
+
+        spec = get_state_spec(state_spec_name)
+        self.state_processor = StateProcessor(spec)
+        active_dim = state_dim if state_dim is not None else self.state_processor.active_dim
+
         self.model = DecisionTransformer(
-            state_dim=state_dim,
+            state_dim=active_dim,
             action_dim=action_dim,
             seq_len=seq_len,
             episode_len=episode_len,
@@ -149,6 +156,8 @@ class DTModel(L.LightningModule):
         fix_global_step_for_multi_optimizers(self.trainer, opt_alpha)
 
         states, actions, rewards, penalties, dones, rtgs, time_steps, mask = batch
+
+        states = self.state_processor.process_training(states).spec_features
 
         # set padding timesteps to 0
         time_steps = time_steps.masked_fill(~mask.bool(), 0)
@@ -301,7 +310,6 @@ class DTModel(L.LightningModule):
                 "DT",
                 {
                     "model": self,
-                    "state_dim": self.hparams.state_dim,
                     "target_rtg": self.hparams.target_rtg,
                 },
                 {},
@@ -362,30 +370,24 @@ class DTModel(L.LightningModule):
         if self.training:
             raise RuntimeError("Cannot call predict in training mode. Use model.eval() before inference.")
 
-        # Scale states using the scalers
-        batch_size, seq_len, state_dim = states.shape
-        states = (
-            self.scalers["state_scaler"]
-            .transform(states.reshape(-1, state_dim))
-            .reshape(batch_size, seq_len, state_dim)
-        )
-        states = states * mask[..., None]
+        processed = self.state_processor.process_inference(states, device=self.device)
+        states = processed.spec_features
 
         # Scale actions similarly to states
-        _, _, action_dim = actions.shape
+        batch_size, seq_len, action_dim = actions.shape
         actions = (
             self.scalers["action_scaler"]
             .transform(actions.reshape(-1, action_dim))
             .reshape(batch_size, seq_len, action_dim)
         )
-        actions = actions * mask[..., None]
-        # NOTE: do not use reward scaler as RTGs already been scaled in bidding step
-        
-        states = torch.as_tensor(states, dtype=torch.float32, device=self.device)
         actions = torch.as_tensor(actions, dtype=torch.float32, device=self.device)
         rtgs = torch.as_tensor(rtgs, dtype=torch.float32, device=self.device)
         time_steps = torch.as_tensor(time_steps, dtype=torch.int64, device=self.device)
         mask = torch.as_tensor(mask, dtype=torch.bool, device=self.device)
+        # NOTE: do not use reward scaler as RTGs already been scaled in bidding step
+
+        states = states * mask[..., None]
+        actions = actions * mask[..., None]
         
         r_out, s_out, a_out = self.model(
             states=states,
@@ -419,14 +421,20 @@ class DTModel(L.LightningModule):
     
     def on_fit_start(self) -> None:
         self.scalers = self.trainer.datamodule.scalers
-    
+        self.state_processor.attach_scaler(self.scalers["state_scaler"])
+
     def on_save_checkpoint(self, checkpoint: dict) -> None:
         if self.scalers is None:
             raise ValueError("Scalers missing: fit or assign scalers before training to enable checkpoint saving.")
         checkpoint["scalers"] = self.scalers
+        checkpoint["state_processor_meta"] = self.state_processor.get_metadata()
     
     def on_load_checkpoint(self, checkpoint: dict) -> None:
         self.scalers = checkpoint["scalers"]
+        meta = checkpoint.get("state_processor_meta")
+        if meta is not None:
+            self.state_processor = StateProcessor.from_metadata(meta)
+        self.state_processor.attach_scaler(self.scalers["state_scaler"])
 
 
 class DTBiddingAgent(BaseBiddingAgent):
@@ -439,7 +447,6 @@ class DTBiddingAgent(BaseBiddingAgent):
         name: str = "DT",
         model_dir: str | Path | None = None,
         checkpoint_file: str = "best.ckpt",
-        state_dim: int | None = None,
         model: DTModel | None = None,
         target_rtg: float = 4.0,
     ) -> None:
@@ -455,8 +462,6 @@ class DTBiddingAgent(BaseBiddingAgent):
             self.model = DTModel.load_from_checkpoint(
                 Path(model_dir) / checkpoint_file,
                 map_location=device,
-                state_dim=state_dim,
-                action_dim=1,
             )
         self.model.eval()
         
@@ -466,7 +471,7 @@ class DTBiddingAgent(BaseBiddingAgent):
         """Reset sequence buffers for decision transformer inference."""
         batch_size = self.num_advertisers
         seq_len = self.model.hparams.seq_len
-        state_dim = self.model.hparams.state_dim
+        state_dim = self.model.state_processor.state_dim
         action_dim = self.model.hparams.action_dim
 
         # Use DTInferenceBuffer instead of manual numpy ring buffers
