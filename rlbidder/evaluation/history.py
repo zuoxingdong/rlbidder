@@ -1,8 +1,18 @@
+from __future__ import annotations
+
 from typing import Self
 
 import numpy as np
 import polars as pl
 from tqdm import tqdm
+
+from rlbidder.state_universe.builder import compute_state_features_numpy
+from rlbidder.state_universe.config import (
+    DEFAULT_CONFIG,
+    LOG_EPS,
+    StateFeatureBuilderConfig,
+    StateUniverseConfig,
+)
 
 
 class StepwiseAuctionHistory(object):
@@ -209,58 +219,61 @@ class StepwiseAuctionHistory(object):
         # Increment steps added
         self.steps_added += 1
 
-    def get_state_features(self) -> np.ndarray:
+    def get_state_features(
+        self,
+        config: StateUniverseConfig | None = None,
+    ) -> np.ndarray:
+        """Compute history features for all advertisers.
+
+        Returns ``(num_advertisers, history_dim)`` array with columns
+        matching ``config.history_columns`` (excludes context features).
+        For the default 27-dim config, ``history_dim=24``.
+
+        ``per_tick`` columns (``pvalue_per_tick``, ``volume_per_tick``) are
+        filled with the latest historical value.  The eval loop
+        (``extract_state_features``) overrides them with current-tick data.
         """
-        Compute and return state features for all advertisers.
+        cfg = config or DEFAULT_CONFIG
+        if self.steps_added == 0:
+            return np.zeros((self.num_advertisers, cfg.history_dimension))
 
-        Returns:
-            np.ndarray: State features of shape (num_advertisers, 13).
+        T = self.steps_added
+        A = self.num_advertisers
 
-        Raises:
-            ValueError: If no steps have been added to the history.
-        """
-        state = np.zeros((self.num_advertisers, 13))
+        # Append a dummy row so we have T+1 ticks.  The ops apply shift(1),
+        # so extracting at tick_index=T gives us the expanding/rolling
+        # aggregates that *include* all T pushed ticks — matching the old
+        # ``np.mean(data[0:T])`` semantics exactly.
+        def _pad(arr: np.ndarray) -> np.ndarray:
+            return np.concatenate([arr, np.zeros((1, A))], axis=0)
 
-        if self.steps_added > 0:
-            # Create a slice object for all proceeding steps
-            all_steps = slice(0, self.steps_added)
-            # Create a slice object for the last 3 steps
-            last3 = slice(max(0, self.steps_added - 3), self.steps_added)
-            
-            # avg_bid_all
-            state[:, 0] = np.mean(self.avg_bids[all_steps], axis=0)
-            # avg_bid_last_3
-            state[:, 1] = np.mean(self.avg_bids[last3], axis=0)
-            # avg_leastWinningCost_all
-            state[:, 2] = np.mean(self.avg_leastWinningCosts[all_steps], axis=0)
-            # avg_pValue_all
-            state[:, 3] = np.mean(self.pValues[all_steps], axis=0)
-            # avg_conversionAction_all
-            state[:, 4] = np.mean(self.avg_conversions[all_steps], axis=0)
-            # avg_xi_all
-            state[:, 5] = np.mean(self.avg_win_status[all_steps], axis=0)
-            # avg_leastWinningCost_last_3
-            state[:, 6] = np.mean(self.avg_leastWinningCosts[last3], axis=0)
-            # avg_pValue_last_3
-            state[:, 7] = np.mean(self.pValues[last3], axis=0)
-            # avg_conversionAction_last_3
-            state[:, 8] = np.mean(self.avg_conversions[last3], axis=0)
-            # avg_xi_last_3
-            state[:, 9] = np.mean(self.avg_win_status[last3], axis=0)
-            # last_3_timeStepIndexs_volume
-            state[:, 10] = np.sum(self.volumes[last3], axis=0)
-            # historical_volume
-            state[:, 11] = np.sum(self.volumes[all_steps], axis=0)
-            # CPA compliance ratio = CPAConstraint / ecpa, with safe division
-            ecpa = np.nan_to_num(self.compute_realized_cpa(), nan=0.0, posinf=0.0, neginf=0.0)
-            with np.errstate(divide='ignore', invalid='ignore'):
-                state[:, 12] = np.divide(
-                    self.agent_cpas, 
-                    ecpa, 
-                    out=np.zeros_like(ecpa, dtype=float), 
-                    where=(ecpa > 0)
-                )
-        return state
+        vol_2d = np.broadcast_to(
+            self.volumes[:T, np.newaxis], (T, A),
+        ).copy()
+
+        raw_by_base: dict[str, np.ndarray] = {
+            "bid": _pad(self.avg_bids[:T]),
+            "lwc": _pad(self.avg_leastWinningCosts[:T]),
+            "pvalue": _pad(self.pValues[:T]),
+            "conv_action": _pad(self.avg_conversions[:T]),
+            "xi": _pad(self.avg_win_status[:T]),
+            "volume": _pad(vol_2d),
+        }
+
+        builder_cfg = StateFeatureBuilderConfig(
+            group_cols=(),
+            order_col="tick",
+            log_eps=LOG_EPS,
+            ema_alpha=cfg.ema_alpha,
+            base_to_raw_col={bf.name: bf.name for bf in cfg.base_features},
+        )
+
+        return compute_state_features_numpy(
+            raw_by_base,
+            cfg=builder_cfg,
+            tick_index=T,  # extract at T (the dummy row), shift(1) yields aggregates through T-1
+            config=cfg,
+        )
 
     def get_total_conversions(self) -> np.ndarray:
         """
