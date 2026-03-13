@@ -8,71 +8,98 @@ def summarize_agent_scores(
     use_best_advertiser: bool = False,
     filter_env_agents: bool = False,
 ) -> pl.DataFrame | tuple[pl.DataFrame, pl.DataFrame]:
-    """
-    Summarize agent scores by finding the best performing advertiser per rotation
-    and then averaging across all rotations for each agent.
+    """Summarize agent scores across all rotations.
 
-    Args:
-        df_agent_summaries: Polars DataFrame with agent summaries containing
-            conversion_list, score_list, budget_spent_ratio_list, and cpa_exceed_ratio_list.
-        group_by_period: Whether to include period in the final grouping.
-        return_intermediate: Whether to return the intermediate DataFrame with 
-            best advertiser metrics per rotation as well.
-        use_best_advertiser: If True, use the best performing advertiser per rotation.
-            If False, use the mean across all advertisers per rotation.
-        filter_env_agents: If True, filter out agents with names containing "-env".
-
-    Returns:
-        Summary DataFrame with mean metrics per agent (and period if specified).
-        If return_intermediate=True, returns tuple of (summary, intermediate_df).
+    Supports pacing and action-jump metrics when they are present in the
+    input DataFrame (backwards-compatible with data that lacks them).
     """
     if filter_env_agents:
         df_agent_summaries = df_agent_summaries.filter(~pl.col("agent_name").str.contains("-env"))
     
-    # Find best performing advertiser per (period, seed, agent_name, rotate_index)
+    has_pacing = all(
+        c in df_agent_summaries.columns
+        for c in ["pacing_score_list", "pacing_penalty_list"]
+    )
+    has_action_jump_metrics = all(
+        c in df_agent_summaries.columns
+        for c in [
+            "mean_abs_delta_alpha_list",
+            "p95_abs_delta_alpha_list",
+            "jump_rate_rel_list",
+            "oscillation_rate_list",
+        ]
+    )
+
+    select_exprs: list[pl.Expr] = [
+        pl.col("agent_name"),
+        pl.col("period"),
+        pl.col("rotate_index"),
+        pl.col("seed"),
+        pl.col("score_list").list.get(pl.col("best_advertiser_idx")).alias("best_score"),
+        pl.col("conversion_list").list.get(pl.col("best_advertiser_idx")).alias("best_conversion"),
+        pl.col("budget_spent_ratio_list").list.get(pl.col("best_advertiser_idx")).alias("best_budget_spent_ratio"),
+        pl.col("cpa_exceed_ratio_list").list.get(pl.col("best_advertiser_idx")).alias("best_cpa_exceed_ratio"),
+        pl.col("score_list").list.mean().alias("mean_score"),
+        pl.col("conversion_list").list.mean().alias("mean_conversion"),
+        pl.col("budget_spent_ratio_list").list.mean().alias("mean_budget_spent_ratio"),
+        pl.col("cpa_exceed_ratio_list").list.mean().alias("mean_cpa_exceed_ratio"),
+    ]
+
+    if has_pacing:
+        select_exprs.extend([
+            pl.col("pacing_score_list").list.get(pl.col("best_advertiser_idx")).alias("best_pacing_score"),
+            pl.col("pacing_score_list").list.mean().alias("mean_pacing_score"),
+            pl.col("pacing_penalty_list").list.mean().alias("mean_pacing_penalty"),
+        ])
+
+    if has_action_jump_metrics:
+        select_exprs.extend([
+            pl.col("mean_abs_delta_alpha_list").list.get(pl.col("best_advertiser_idx")).alias("best_action_mean_abs_delta_alpha"),
+            pl.col("p95_abs_delta_alpha_list").list.get(pl.col("best_advertiser_idx")).alias("best_action_p95_abs_delta_alpha"),
+            pl.col("jump_rate_rel_list").list.get(pl.col("best_advertiser_idx")).alias("best_action_jump_rate_rel"),
+            pl.col("oscillation_rate_list").list.get(pl.col("best_advertiser_idx")).alias("best_action_oscillation_rate"),
+            pl.col("mean_abs_delta_alpha_list").list.mean().alias("mean_action_mean_abs_delta_alpha"),
+            pl.col("p95_abs_delta_alpha_list").list.mean().alias("mean_action_p95_abs_delta_alpha"),
+            pl.col("jump_rate_rel_list").list.mean().alias("mean_action_jump_rate_rel"),
+            pl.col("oscillation_rate_list").list.mean().alias("mean_action_oscillation_rate"),
+        ])
+
     df_per_rotation = (
         df_agent_summaries
         .with_columns(
-            # Find index of advertiser with highest conversion for this rotation
             best_advertiser_idx=pl.col("conversion_list").list.arg_max(),
         )
-        .select(
-            pl.col("agent_name"),
-            pl.col("period"), 
-            pl.col("rotate_index"),
-            pl.col("seed"),
-            # Extract metrics for the best performing advertiser
-            best_score=pl.col("score_list").list.get(pl.col("best_advertiser_idx")),
-            best_conversion=pl.col("conversion_list").list.get(pl.col("best_advertiser_idx")),
-            best_budget_spent_ratio=pl.col("budget_spent_ratio_list").list.get(pl.col("best_advertiser_idx")),
-            best_cpa_exceed_ratio=pl.col("cpa_exceed_ratio_list").list.get(pl.col("best_advertiser_idx")),
-            mean_score=pl.col("score_list").list.mean(),
-            mean_conversion=pl.col("conversion_list").list.mean(),
-            mean_budget_spent_ratio=pl.col("budget_spent_ratio_list").list.mean(),
-            mean_cpa_exceed_ratio=pl.col("cpa_exceed_ratio_list").list.mean(),
-        )
+        .select(select_exprs)
     )
 
-    # Define grouping columns
     group_cols = ["agent_name"]
     if group_by_period:
         group_cols = ["period", "agent_name"]
         
-    # Choose metrics based on use_best_advertiser flag
     prefix = "best" if use_best_advertiser else "mean"
     
-    # Aggregate across all rotations
-    df_summary = (
-        df_per_rotation
-        .group_by(group_cols)
-        .agg(
-            mean_returns=pl.col(f"{prefix}_conversion").mean(),
-            mean_score=pl.col(f"{prefix}_score").mean(), 
-            mean_budget_spent_ratio=pl.col(f"{prefix}_budget_spent_ratio").mean(),
-            mean_cpa_exceed_ratio=pl.col(f"{prefix}_cpa_exceed_ratio").drop_nans().mean(),
-        )
-        .sort(group_cols)
-    )
+    agg_exprs: list[pl.Expr] = [
+        pl.col(f"{prefix}_conversion").mean().alias("mean_returns"),
+        pl.col(f"{prefix}_score").mean().alias("mean_score"),
+        pl.col(f"{prefix}_budget_spent_ratio").mean().alias("mean_budget_spent_ratio"),
+        pl.col(f"{prefix}_cpa_exceed_ratio").drop_nans().mean().alias("mean_cpa_exceed_ratio"),
+    ]
+
+    if has_pacing:
+        agg_exprs.extend([
+            pl.col(f"{prefix}_pacing_score").mean().alias("mean_pacing_score"),
+            pl.col("mean_pacing_penalty").mean().alias("mean_pacing_penalty"),
+        ])
+
+    if has_action_jump_metrics:
+        agg_exprs.extend([
+            pl.col(f"{prefix}_action_mean_abs_delta_alpha").mean().alias("mean_action_mean_abs_delta_alpha"),
+            pl.col(f"{prefix}_action_p95_abs_delta_alpha").mean().alias("mean_action_p95_abs_delta_alpha"),
+            pl.col(f"{prefix}_action_jump_rate_rel").mean().alias("mean_action_jump_rate_rel"),
+            pl.col(f"{prefix}_action_oscillation_rate").mean().alias("mean_action_oscillation_rate"),
+        ])
+
+    df_summary = df_per_rotation.group_by(group_cols).agg(agg_exprs).sort(group_cols)
 
     if return_intermediate:
         return df_summary, df_per_rotation

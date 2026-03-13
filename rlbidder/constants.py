@@ -3,6 +3,7 @@
 # ============================================================================
 DEFAULT_SEED = 42
 DEFAULT_NUM_EVAL_SEEDS = 3
+DEFAULT_VAL_PERIODS: list[int] = [14, 15]
 
 # ============================================================================
 # Feature Configuration — derived from state_universe
@@ -40,6 +41,7 @@ DONE_COL = "done"
 REWARD_DENSE_COL = "reward_dense"
 REWARD_SPARSE_COL = "reward_sparse"
 CPA_COMPLIANCE_RATIO_COL = "cpa_compliance_ratio"
+PACING_COMPLIANCE_RATIO_COL = "pacing_compliance_ratio"
 
 # =========================================================================
 # File naming conventions
@@ -52,3 +54,9 @@ EVAL_FILE_PREFIX = "eval-"
 TRAIN_PERIOD_FILE_PREFIX = "train-period-"
 PROCESSED_SUBDIR = "processed"
 SCALED_TRANSITIONS_SUBDIR = "scaled_transitions"
+
+# ============================================================================
+# Reward and Penalty Configuration
+# ============================================================================
+DEFAULT_PACING_PENALTY_ALPHA = 2.0  # Power-law exponent for terminal pacing penalty: (1 - gap)^alpha
+DEFAULT_CPA_PENALTY_POWER = 2.0  # Power for CPA compliance penalty

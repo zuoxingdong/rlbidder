@@ -18,6 +18,7 @@ from rlbidder.constants import (
     REWARD_SPARSE_COL,
     DONE_COL,
     CPA_COMPLIANCE_RATIO_COL,
+    PACING_COMPLIANCE_RATIO_COL,
     TRAIN_FILE_PREFIX,
     TICK_FILE_PREFIX,
     RAW_TRAJ_FILE_GLOB,
@@ -25,6 +26,7 @@ from rlbidder.constants import (
     EVAL_FILE_PREFIX,
     TRAIN_PERIOD_FILE_PREFIX,
 )
+from rlbidder.state_universe.config import NUM_TICKS
 from rlbidder.state_universe.builder import (
     add_state_universe_feature_columns,
     add_state_vector_column,
@@ -236,6 +238,50 @@ def get_delivery_period_indices(data_dir: Path | str, prefix: str = PERIOD_FILE_
         if match:
             indices.append(int(match.group(1)))
     return sorted(indices)
+
+
+def calculate_terminal_pacing_penalty(
+    lf: pl.LazyFrame,
+    total_ticks: int = NUM_TICKS,
+) -> pl.LazyFrame:
+    """Pacing compliance ratio broadcast to all steps in a trajectory.
+
+    Computes the raw ratio ``(1 - gap)`` at the terminal step (``done=1``)
+    where ``gap = |bgtleft - timeleft|``, then broadcasts the same value
+    to every step in the trajectory.
+
+    The stored value is a pure ratio in [0, 1] -- no power-law exponent
+    is applied here.  The exponent is applied at consumption time
+    (training reward shaping or eval scoring).
+    """
+    traj_keys = ["deliveryPeriodIndex", "advertiserNumber"]
+
+    timeleft_expr = 1.0 - pl.col("timeStepIndex").cast(pl.Float64) / (total_ticks - 1)
+    cum_cost_expr = (
+        pl.col("cost")
+        .cum_sum()
+        .over(traj_keys, order_by="timeStepIndex", descending=False)
+    )
+    bgtleft_expr = pl.when(pl.col("budget") > 0).then(
+        (1.0 - cum_cost_expr / pl.col("budget")).clip(0.0, 1.0)
+    ).otherwise(0.0)
+
+    gap_expr = (bgtleft_expr - timeleft_expr).abs().clip(0.0, 1.0)
+    ratio_expr = 1.0 - gap_expr
+
+    terminal_ratio = (
+        pl.when(pl.col("done") == 1)
+        .then(ratio_expr)
+        .otherwise(None)
+    )
+
+    return lf.with_columns(
+        pacing_compliance_ratio=terminal_ratio
+        .backward_fill()
+        .over(traj_keys, order_by="timeStepIndex")
+        .fill_null(1.0)
+        .fill_nan(1.0),
+    )
 
 
 def create_training_data_for_all_periods(

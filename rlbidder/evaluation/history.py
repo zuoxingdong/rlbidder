@@ -370,3 +370,30 @@ class StepwiseAuctionHistory(object):
             f"num_advertisers={self.num_advertisers}, "
             f")"
         )
+
+
+def compute_terminal_pacing_penalty(
+    budget_spent_ratio: np.ndarray,
+    timeleft_at_terminal: np.ndarray | float,
+    penalty_alpha: float = 2.0,
+) -> np.ndarray:
+    """Symmetric power-law terminal pacing penalty: ``(1 - gap)^alpha``.
+
+    Penalizes both early budget exhaustion (overspend) and underspending
+    symmetrically based on the absolute gap between remaining budget
+    fraction and remaining time fraction at trajectory end.
+
+    Args:
+        budget_spent_ratio: Per-advertiser total_spent / budget, shape ``[A]``.
+        timeleft_at_terminal: Per-advertiser time-left fraction at the moment
+            the trajectory effectively ended (0.0 if time ran out, >0 if budget
+            was exhausted early).  Scalar or shape ``[A]``.
+        penalty_alpha: Power-law exponent.  Higher values penalize small
+            pacing gaps more aggressively.
+
+    Returns:
+        penalty: shape ``[A]``, in [0, 1].  1.0 = perfect pacing.
+    """
+    bgtleft = np.clip(1.0 - np.asarray(budget_spent_ratio, dtype=float), 0.0, 1.0)
+    gap = np.clip(np.abs(bgtleft - np.asarray(timeleft_at_terminal, dtype=float)), 0.0, 1.0)
+    return (1.0 - gap) ** penalty_alpha
