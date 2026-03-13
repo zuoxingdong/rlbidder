@@ -40,4 +40,4 @@ class FixedCPABiddingAgent(BaseBiddingAgent):
         auction_history: StepwiseAuctionHistory,
     ) -> np.ndarray:
         alpha = self.cpa[None, :]
-        return alpha * pValues
+        return alpha

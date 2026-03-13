@@ -103,4 +103,4 @@ class FTRLBiddingAgent(BaseBiddingAgent):
             self._lambda = self._lambda * np.exp(log_step)
 
         alpha = 1.0 / self._lambda
-        return alpha[None, :] * pValues
+        return alpha[None, :]

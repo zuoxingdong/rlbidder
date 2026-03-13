@@ -40,6 +40,6 @@ class ConstantBidAgent(BaseBiddingAgent):
         pValueSigmas: np.ndarray,
         auction_history: object,
     ) -> np.ndarray:
-        # Bid a constant fraction of CPA for all auctions
         constant_bid = self.cpa * self.bid_fraction
-        return np.full_like(pValues, constant_bid[None, :])
+        safe_pv = np.where(pValues > 1e-12, pValues, 1e-12)
+        return constant_bid[None, :] / safe_pv

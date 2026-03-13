@@ -42,6 +42,7 @@ class IQLModel(L.LightningModule):
         reward_scale: float = 1.0,
         reward_bias: float = 0.0,
         cpa_penalty_beta: float = 2.0,
+        pacing_penalty_beta: float = 0.0,
         actor_hidden_sizes: list[int] = [512, 512, 512],
         critic_hidden_sizes: list[int] = [512, 512, 512],
         value_hidden_sizes: list[int] = [512, 512, 512],
@@ -377,7 +378,7 @@ class IQLModel(L.LightningModule):
         sch_actor = self.lr_schedulers()
         fix_global_step_for_multi_optimizers(self.trainer, opt_alpha, opt_qf, opt_vf)
 
-        states, actions, rewards, next_states, dones, cpa_compliance_ratios = batch
+        states, actions, rewards, next_states, dones, cpa_compliance_ratios, pacing_compliance_ratios, time_step_indices = batch
         states = self.state_processor.process_training(states).spec_features
         next_states = self.state_processor.process_training(next_states).spec_features
 
@@ -387,6 +388,10 @@ class IQLModel(L.LightningModule):
             (cpa_compliance_ratios.clip(0, 1) ** self.hparams.cpa_penalty_beta),
             1,
         )
+        # Pacing penalty (optional, off by default)
+        if self.hparams.pacing_penalty_beta > 0:
+            pacing_penalty = pacing_compliance_ratios.clip(0, 1) ** self.hparams.pacing_penalty_beta
+            penalty = penalty * pacing_penalty
         rewards = rewards * penalty
         # Scale rewards
         rewards = rewards * self.hparams.reward_scale + self.hparams.reward_bias
@@ -545,14 +550,15 @@ class IQLModel(L.LightningModule):
                 mean_returns = float(df_val.select("mean_returns").item())
                 mean_score = float(df_val.select("mean_score").item())
                 mean_budget_spent_ratio = float(df_val.select("mean_budget_spent_ratio").item())
+                mean_pacing_score = float(df_val.select("mean_pacing_score").item()) if "mean_pacing_score" in df_val.columns else 0.0
 
         # Broadcast metrics from rank 0 to all ranks
         vals = torch.tensor(
-            [mean_returns, mean_score, mean_budget_spent_ratio], dtype=torch.float32, device=self.device
+            [mean_returns, mean_score, mean_budget_spent_ratio, mean_pacing_score], dtype=torch.float32, device=self.device
         )
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             vals = self.trainer.strategy.broadcast(vals, src=0)
-        mean_returns, mean_score, mean_budget_spent_ratio = [float(x) for x in vals.tolist()]
+        mean_returns, mean_score, mean_budget_spent_ratio, mean_pacing_score = [float(x) for x in vals.tolist()]
 
         # Log on all ranks (no further dist sync needed since values are identical)
         self.log_dict(
@@ -560,6 +566,7 @@ class IQLModel(L.LightningModule):
                 "val/mean_returns": mean_returns,
                 "val/mean_score": mean_score,
                 "val/mean_budget_spent_ratio": mean_budget_spent_ratio,
+                "val/mean_pacing_score": mean_pacing_score,
             },
             on_step=False,
             on_epoch=True,
@@ -628,6 +635,7 @@ class IQLBiddingAgent(BaseBiddingAgent):
             self.model = IQLModel.load_from_checkpoint(
                 Path(model_dir) / checkpoint_file,
                 map_location=device,
+                weights_only=False,
             )
         self.model.eval()
 
@@ -662,7 +670,5 @@ class IQLBiddingAgent(BaseBiddingAgent):
             total_ticks=NUM_TICKS,
         )
 
-        # Use model's predict for normalization and inference
         alpha = self.model.predict(states)
-        alpha = alpha[None, :].clip(min=0.0)
-        return alpha * pValues
+        return alpha[None, :].clip(min=0.0)

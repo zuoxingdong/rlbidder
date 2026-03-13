@@ -334,14 +334,15 @@ class DTModel(L.LightningModule):
                 mean_returns = float(df_val.select("mean_returns").item())
                 mean_score = float(df_val.select("mean_score").item())
                 mean_budget_spent_ratio = float(df_val.select("mean_budget_spent_ratio").item())
+                mean_pacing_score = float(df_val.select("mean_pacing_score").item()) if "mean_pacing_score" in df_val.columns else 0.0
 
         # Broadcast metrics from rank 0 to all ranks
         vals = torch.tensor(
-            [mean_returns, mean_score, mean_budget_spent_ratio], dtype=torch.float32, device=self.device
+            [mean_returns, mean_score, mean_budget_spent_ratio, mean_pacing_score], dtype=torch.float32, device=self.device
         )
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             vals = self.trainer.strategy.broadcast(vals, src=0)
-        mean_returns, mean_score, mean_budget_spent_ratio = [float(x) for x in vals.tolist()]
+        mean_returns, mean_score, mean_budget_spent_ratio, mean_pacing_score = [float(x) for x in vals.tolist()]
 
         # Log on all ranks (no further dist sync needed since values are identical)
         self.log_dict(
@@ -349,6 +350,7 @@ class DTModel(L.LightningModule):
                 "val/mean_returns": mean_returns,
                 "val/mean_score": mean_score,
                 "val/mean_budget_spent_ratio": mean_budget_spent_ratio,
+                "val/mean_pacing_score": mean_pacing_score,
             },
             on_step=False,
             on_epoch=True,
@@ -462,6 +464,7 @@ class DTBiddingAgent(BaseBiddingAgent):
             self.model = DTModel.load_from_checkpoint(
                 Path(model_dir) / checkpoint_file,
                 map_location=device,
+                weights_only=False,
             )
         self.model.eval()
         
@@ -544,5 +547,4 @@ class DTBiddingAgent(BaseBiddingAgent):
         # Store the current action prediction
         self.last_action[:] = alpha[:, None]
 
-        alpha = alpha[None, :].clip(min=0.0)  # pValues: [opportunities, adv_indicies]
-        return alpha * pValues
+        return alpha[None, :].clip(min=0.0)
