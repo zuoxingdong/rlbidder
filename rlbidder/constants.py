@@ -5,9 +5,11 @@ DEFAULT_SEED = 42
 DEFAULT_NUM_EVAL_SEEDS = 3
 
 # ============================================================================
-# Feature Configuration
+# Feature Configuration — derived from state_universe
 # ============================================================================
-NUM_TICKS = 48
+from rlbidder.state_universe.config import DEFAULT_CONFIG  # noqa: E402
+from rlbidder.state_universe.config import NUM_TICKS as NUM_TICKS  # noqa: E402
+
 CAMPAIGN_KEYS = [
     "deliveryPeriodIndex",
     "advertiserNumber",
@@ -15,28 +17,7 @@ CAMPAIGN_KEYS = [
     "budget",
     "CPAConstraint"
 ]
-STATE_COLS = [
-    "timeleft",
-    "bgtleft",
-    "avg_bid_all",
-    "avg_bid_last_3",
-    "avg_leastWinningCost_all",
-    "avg_pValue_all",
-    "avg_conversionAction_all",
-    "avg_xi_all",
-    "avg_leastWinningCost_last_3",
-    "avg_pValue_last_3",
-    "avg_conversionAction_last_3",
-    "avg_xi_last_3",
-    "pValue_mean",
-    "timeStepIndex_volume",
-    "last_3_timeStepIndexs_volume",
-    "historical_volume",
-]
-STATE_COLS_WITH_CPA_COMPLIANCE_RATIO = STATE_COLS + ["cpa_compliance_ratio"]
-STATE_DIM = len(STATE_COLS_WITH_CPA_COMPLIANCE_RATIO)  # 17
-HISTORY_FEATURE_DIM = 13  # from StepwiseAuctionHistory.get_state_features
-ROLLING_WINDOW_LAST_K = 3
+STATE_COLS = list(DEFAULT_CONFIG.all_columns)
 
 # ============================================================================
 # Auction Simulation Configuration

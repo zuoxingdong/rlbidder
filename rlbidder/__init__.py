@@ -5,7 +5,6 @@ from rlbidder.constants import (
     DEFAULT_NUM_EVAL_SEEDS,
     DEFAULT_SEED,
     NUM_TICKS,
-    STATE_DIM,
 )
 from rlbidder.utils import (
     CustomValidationCallback,
@@ -30,7 +29,6 @@ __all__ = [
     "DEFAULT_SEED",
     "DEFAULT_NUM_EVAL_SEEDS",
     "NUM_TICKS",
-    "STATE_DIM",
     # utilities
     "generate_seeds",
     "regression_report",

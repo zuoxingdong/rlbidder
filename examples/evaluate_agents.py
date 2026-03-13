@@ -28,7 +28,6 @@ from rlbidder.constants import (
     DEFAULT_NUM_EVAL_SEEDS,
     DEFAULT_SEED,
     MIN_REMAINING_BUDGET,
-    STATE_DIM,
 )
 from rlbidder.evaluation import (  # noqa: E402
     OnlineCampaignEvaluator,
@@ -53,7 +52,6 @@ class AgentConfig:
     model_dir: str = str(CURRENT_DIR / "checkpoints" / "iql")
     backbone_model_dir: str = str(CURRENT_DIR / "checkpoints" / "dt")
     checkpoint_file: str = "best.ckpt"
-    state_dim: int = STATE_DIM
     seed: int = DEFAULT_SEED
     target_rtg: float = 1.0
 
@@ -107,28 +105,24 @@ def create_agent_config(cfg: AgentConfig) -> tuple[type, str, dict[str, Any], di
         return (CQLBiddingAgent, name, {
             "model_dir": model_dir,
             "checkpoint_file": cfg.checkpoint_file,
-            "state_dim": cfg.state_dim,
         }, {})
     elif cfg.agent_class == "IQLBiddingAgent":
         name = cfg.name if cfg.name is not None else "IQL"
         return (IQLBiddingAgent, name, {
             "model_dir": model_dir,
             "checkpoint_file": cfg.checkpoint_file,
-            "state_dim": cfg.state_dim,
         }, {})
     elif cfg.agent_class == "BCBiddingAgent":
         name = cfg.name if cfg.name is not None else "BC"
         return (BCBiddingAgent, name, {
             "model_dir": model_dir,
             "checkpoint_file": cfg.checkpoint_file,
-            "state_dim": cfg.state_dim,
         }, {})
     elif cfg.agent_class == "DTBiddingAgent":
         name = cfg.name if cfg.name is not None else "DT"
         return (DTBiddingAgent, name, {
             "model_dir": model_dir,
             "checkpoint_file": cfg.checkpoint_file,
-            "state_dim": cfg.state_dim,
             "target_rtg": cfg.target_rtg,
         }, {})
     elif cfg.agent_class == "GAVEBiddingAgent":
@@ -136,7 +130,6 @@ def create_agent_config(cfg: AgentConfig) -> tuple[type, str, dict[str, Any], di
         return (GAVEBiddingAgent, name, {
             "model_dir": model_dir,
             "checkpoint_file": cfg.checkpoint_file,
-            "state_dim": cfg.state_dim,
             "target_rtg": cfg.target_rtg,
         }, {})
     elif cfg.agent_class == "GASBiddingAgent":
@@ -145,7 +138,6 @@ def create_agent_config(cfg: AgentConfig) -> tuple[type, str, dict[str, Any], di
             "model_dir": model_dir,
             "backbone_model_dir": cfg.backbone_model_dir,
             "checkpoint_file": cfg.checkpoint_file,
-            "state_dim": cfg.state_dim,
             "target_rtg": cfg.target_rtg,
         }, {})
     elif cfg.agent_class == "FixedCPABiddingAgent":
