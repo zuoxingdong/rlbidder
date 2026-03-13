@@ -56,4 +56,4 @@ class StochasticCPABiddingAgent(BaseBiddingAgent):
         sampled_cpa = self.rng.normal(loc=self.cpa, scale=std)
         sampled_cpa = np.clip(sampled_cpa, 1e-8, None)  # avoid negative or zero CPA
         alpha = sampled_cpa[None, :]
-        return alpha * pValues
+        return alpha

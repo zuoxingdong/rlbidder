@@ -115,7 +115,7 @@ class PIDBudgetPacerBiddingAgent(BaseBiddingAgent):
             self.alpha = np.maximum(0.01, self.alpha * np.exp(delta))
 
         alpha = self.alpha[None, :]
-        return alpha * pValues
+        return alpha
 
 
 class PIDCPABiddingAgent(BaseBiddingAgent):
@@ -213,4 +213,4 @@ class PIDCPABiddingAgent(BaseBiddingAgent):
             self.alpha = np.maximum(0.01, self.alpha * np.exp(delta))
 
         alpha = self.alpha[None, :]
-        return alpha * pValues
+        return alpha
