@@ -59,4 +59,4 @@ class ValueScaledCPABiddingAgent(BaseBiddingAgent):
 
         # Alpha: CPA weighted by value distribution
         alpha = self.cpa[None, :] * weights
-        return alpha * pValues
+        return alpha

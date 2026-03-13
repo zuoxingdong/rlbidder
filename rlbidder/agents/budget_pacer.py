@@ -91,4 +91,4 @@ class BudgetPacerBiddingAgent(BaseBiddingAgent):
             self.alpha = np.select(conds, choices, default=self.alpha)
         
         alpha = self.alpha[None, :]
-        return alpha * pValues
+        return alpha

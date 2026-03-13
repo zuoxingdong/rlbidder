@@ -16,9 +16,8 @@ from torch.utils.data import (
 
 from rlbidder.data.traj_dataset import TrajDataset
 from rlbidder.data.replay_buffer import OfflineReplayBuffer
-from rlbidder.evaluation import OnlineCampaignEvaluator
-from rlbidder.utils import generate_seeds
 from rlbidder.constants import DEFAULT_SEED, DEFAULT_NUM_EVAL_SEEDS, TRAIN_FILE_PREFIX
+from rlbidder.evaluation import OfflineCampaignEvaluator, OnlineCampaignEvaluator
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
@@ -32,6 +31,7 @@ class OfflineDataModule(L.LightningDataModule):
         batch_size: int = 256,
         reward_type: str = "dense",
         val_periods: list[int] = [7, 8],
+        evaluator_type: str = "offline",  # "offline" | "online"
     ) -> None:
         super().__init__()
         self.data_dir = Path(data_dir)
@@ -39,6 +39,7 @@ class OfflineDataModule(L.LightningDataModule):
         self.batch_size = batch_size
         self.reward_type = reward_type  # "dense" or "sparse"
         self.val_periods = val_periods
+        self.evaluator_type = evaluator_type
 
         # placeholders; will be set in prepare_data()
         self.train_periods = None
@@ -88,14 +89,30 @@ class OfflineDataModule(L.LightningDataModule):
         logger.info("Min/Max episode return: %s / %s", self.min_epi_ret, self.max_epi_ret)
         logger.info("Max episode length: %s", self.max_epi_len)
 
-        self.evaluator = OnlineCampaignEvaluator(
-            data_dir=self.data_dir,
-            min_remaining_budget=0.1,
-            delivery_period_indices=self.val_periods,
-            seeds=generate_seeds(DEFAULT_SEED, DEFAULT_NUM_EVAL_SEEDS),
-            verbose=True,
-        )
-        logger.info("OnlineCampaignEvaluator initialized.")
+        if self.evaluator_type == "offline":
+            self.evaluator = OfflineCampaignEvaluator(
+                data_dir=self.data_dir,
+                min_remaining_budget=0.1,
+                delivery_period_indices=self.val_periods,
+                base_seed=DEFAULT_SEED,
+                num_seeds=DEFAULT_NUM_EVAL_SEEDS,
+                verbose=True,
+            )
+            logger.info("OfflineCampaignEvaluator initialized.")
+        elif self.evaluator_type == "online":
+            self.evaluator = OnlineCampaignEvaluator(
+                data_dir=self.data_dir,
+                min_remaining_budget=0.1,
+                delivery_period_indices=self.val_periods,
+                base_seed=DEFAULT_SEED,
+                num_seeds=DEFAULT_NUM_EVAL_SEEDS,
+                verbose=True,
+            )
+            logger.info("OnlineCampaignEvaluator initialized.")
+        else:
+            raise ValueError(
+                f"evaluator_type must be 'offline' or 'online', got: {self.evaluator_type!r}"
+            )
 
     def _prepare_train_replay_buffer(self) -> OfflineReplayBuffer:
         df_train_transitions = self.lf_train_transitions.collect()
@@ -108,6 +125,16 @@ class OfflineDataModule(L.LightningDataModule):
         normalized_next_state = df_train_transitions["next_state"].to_numpy()
         done = df_train_transitions["done"].to_numpy()
         cpa_compliance_ratio = df_train_transitions["cpa_compliance_ratio"].to_numpy()
+        pacing_compliance_ratio = (
+            df_train_transitions["pacing_compliance_ratio"].to_numpy()
+            if "pacing_compliance_ratio" in df_train_transitions.columns
+            else None
+        )
+        time_step_index = (
+            df_train_transitions["timeStepIndex"].to_numpy()
+            if "timeStepIndex" in df_train_transitions.columns
+            else None
+        )
         buffer = OfflineReplayBuffer(
             buffer_size=len(normalized_state),
             obs_shape=normalized_state.shape[1:],
@@ -120,6 +147,8 @@ class OfflineDataModule(L.LightningDataModule):
             next_state=normalized_next_state,
             done=done,
             cpa_compliance_ratio=cpa_compliance_ratio,
+            pacing_compliance_ratio=pacing_compliance_ratio,
+            timeStepIndex=time_step_index,
         )
         logger.info("Training replay buffer created: %s samples using %s.", len(normalized_state), reward_col_scaled)
         
@@ -199,6 +228,7 @@ class OfflineDTDataModule(L.LightningDataModule):
         batch_size: int = 256,
         reward_type: str = "dense",
         val_periods: list[int] = [7, 8],
+        evaluator_type: str = "offline",  # "offline" | "online"
     ) -> None:
         super().__init__()
         self.dt_traj_path = dt_traj_path
@@ -209,6 +239,7 @@ class OfflineDTDataModule(L.LightningDataModule):
         self.batch_size = batch_size
         self.reward_type = reward_type  # "dense" or "sparse"
         self.val_periods = val_periods
+        self.evaluator_type = evaluator_type
         
         # Placeholder for scalers
         # These will be set during prepare_data
@@ -226,14 +257,30 @@ class OfflineDTDataModule(L.LightningDataModule):
         self.val_period = self.val_periods
         logger.info("Validation period: %s", self.val_period)
 
-        self.evaluator = OnlineCampaignEvaluator(
-            data_dir=self.data_dir,
-            min_remaining_budget=0.1,
-            delivery_period_indices=self.val_periods,
-            seeds=generate_seeds(DEFAULT_SEED, DEFAULT_NUM_EVAL_SEEDS),
-            verbose=True,
-        )
-        logger.info("OnlineCampaignEvaluator initialized.")
+        if self.evaluator_type == "offline":
+            self.evaluator = OfflineCampaignEvaluator(
+                data_dir=self.data_dir,
+                min_remaining_budget=0.1,
+                delivery_period_indices=self.val_periods,
+                base_seed=DEFAULT_SEED,
+                num_seeds=DEFAULT_NUM_EVAL_SEEDS,
+                verbose=True,
+            )
+            logger.info("OfflineCampaignEvaluator initialized.")
+        elif self.evaluator_type == "online":
+            self.evaluator = OnlineCampaignEvaluator(
+                data_dir=self.data_dir,
+                min_remaining_budget=0.1,
+                delivery_period_indices=self.val_periods,
+                base_seed=DEFAULT_SEED,
+                num_seeds=DEFAULT_NUM_EVAL_SEEDS,
+                verbose=True,
+            )
+            logger.info("OnlineCampaignEvaluator initialized.")
+        else:
+            raise ValueError(
+                f"evaluator_type must be 'offline' or 'online', got: {self.evaluator_type!r}"
+            )
 
     def setup(self, stage: str) -> None:
 
