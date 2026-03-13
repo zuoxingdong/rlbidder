@@ -15,6 +15,7 @@ from rlbidder.agents import (  # noqa: E402
     CQLBiddingAgent,
     DTBiddingAgent,
     FixedCPABiddingAgent,
+    FTRLBiddingAgent,
     GASBiddingAgent,
     GAVEBiddingAgent,
     IQLBiddingAgent,
@@ -196,6 +197,13 @@ def create_agent_config(cfg: AgentConfig) -> tuple[type, str, dict[str, Any], di
             {
                 "pid_params": (0.004, 8.556e-06, 0.00373),
             },
+            {},
+        )
+    elif cfg.agent_class == "FTRLBiddingAgent":
+        return (
+            FTRLBiddingAgent,
+            cfg.name if cfg.name is not None else "FTRL",
+            {"eta": 0.1},
             {},
         )
     else:
