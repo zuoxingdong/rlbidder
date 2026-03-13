@@ -18,7 +18,7 @@ CURRENT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = CURRENT_DIR.parent
 
 from rlbidder.agents.iql import IQLModel  # noqa: E402
-from rlbidder.constants import DEFAULT_SEED
+from rlbidder.constants import DEFAULT_SEED, DEFAULT_VAL_PERIODS
 from rlbidder.data.data_module import OfflineDataModule  # noqa: E402
 from rlbidder.utils import CustomValidationCallback, get_progress_bar_callback, configure_logging  # noqa: E402
 
@@ -31,6 +31,7 @@ class DataConfig:
     scaler_dir: str = str(PROJECT_ROOT / "data" / "scaled_transitions")
     batch_size: int = 512
     reward_type: str = "dense"  # "dense" or "sparse"
+    evaluator_type: str = "offline"  # "offline" | "online" for validation
 
 
 @dataclass
@@ -42,6 +43,7 @@ class ModelConfig:
     reward_scale: float = 1.0
     reward_bias: float = 0.0
     cpa_penalty_beta: float = 2.0
+    pacing_penalty_beta: float = 0.0
     actor_hidden_sizes: list[int] = field(default_factory=lambda: [512, 512, 512])
     critic_hidden_sizes: list[int] = field(default_factory=lambda: [512, 512, 512])
     value_hidden_sizes: list[int] = field(default_factory=lambda: [512, 512, 512])
@@ -122,7 +124,8 @@ def main(
         scaler_dir=Path(cfg.data.scaler_dir),
         batch_size=cfg.data.batch_size,
         reward_type=cfg.data.reward_type,
-        val_periods=[14,15],
+        val_periods=DEFAULT_VAL_PERIODS,
+        evaluator_type=cfg.data.evaluator_type,
     )
 
     model = IQLModel(
@@ -132,6 +135,7 @@ def main(
         reward_scale=cfg.model_cfg.reward_scale,
         reward_bias=cfg.model_cfg.reward_bias,
         cpa_penalty_beta=cfg.model_cfg.cpa_penalty_beta,
+        pacing_penalty_beta=cfg.model_cfg.pacing_penalty_beta,
         actor_hidden_sizes=cfg.model_cfg.actor_hidden_sizes,
         critic_hidden_sizes=cfg.model_cfg.critic_hidden_sizes,
         value_hidden_sizes=cfg.model_cfg.value_hidden_sizes,

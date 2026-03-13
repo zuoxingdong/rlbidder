@@ -19,7 +19,7 @@ CURRENT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = CURRENT_DIR.parent
 
 from rlbidder.agents.bc import BCModel  # noqa: E402
-from rlbidder.constants import DEFAULT_SEED
+from rlbidder.constants import DEFAULT_SEED, DEFAULT_VAL_PERIODS
 from rlbidder.data.data_module import OfflineDataModule  # noqa: E402
 from rlbidder.utils import CustomValidationCallback, get_progress_bar_callback, configure_logging  # noqa: E402
 
@@ -31,6 +31,7 @@ class DataConfig:
     data_dir: str = str(PROJECT_ROOT / "data" / "processed")
     scaler_dir: str = str(PROJECT_ROOT / "data" / "scaled_transitions")
     batch_size: int = 512
+    evaluator_type: str = "offline"  # "offline" | "online" for validation
 
 
 @dataclass
@@ -39,6 +40,7 @@ class ModelConfig:
     lr: float = 1e-4
     hidden_sizes: list[int] = field(default_factory=lambda: [512, 512, 512])
     val_metric: str = "mean_score"
+    pacing_penalty_beta: float = 0.0
 
 
 @dataclass
@@ -93,6 +95,8 @@ def main(
         data_dir=Path(cfg.data.data_dir),
         scaler_dir=Path(cfg.data.scaler_dir),
         batch_size=cfg.data.batch_size,
+        val_periods=DEFAULT_VAL_PERIODS,
+        evaluator_type=cfg.data.evaluator_type,
     )
 
     model = BCModel(
@@ -100,6 +104,7 @@ def main(
         hidden_sizes=cfg.model_cfg.hidden_sizes,
         val_metric=cfg.model_cfg.val_metric,
         state_spec_name=cfg.model_cfg.state_spec_name,
+        pacing_penalty_beta=cfg.model_cfg.pacing_penalty_beta,
     )
 
     checkpoint_callback = ModelCheckpoint(

@@ -18,7 +18,7 @@ torch.set_float32_matmul_precision("high")
 CURRENT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = CURRENT_DIR.parent
 
-from rlbidder.constants import NUM_TICKS, DEFAULT_SEED
+from rlbidder.constants import NUM_TICKS, DEFAULT_SEED, DEFAULT_VAL_PERIODS
 from rlbidder.agents.dt import DTModel  # noqa: E402
 from rlbidder.data.data_module import OfflineDTDataModule  # noqa: E402
 from rlbidder.utils import CustomValidationCallback, get_progress_bar_callback, configure_logging  # noqa: E402
@@ -32,6 +32,7 @@ class DataConfig:
     batch_size: int = 256
     seq_len: int = 20
     seed: int = DEFAULT_SEED
+    evaluator_type: str = "offline"  # "offline" | "online" for validation
 
 
 @dataclass
@@ -115,7 +116,9 @@ def main(
         seq_len=cfg.data.seq_len,
         seed=cfg.data.seed,
         batch_size=cfg.data.batch_size,
-        reward_type="dense",  # Use dense rewards for DT
+        reward_type="dense",
+        val_periods=DEFAULT_VAL_PERIODS,
+        evaluator_type=cfg.data.evaluator_type,
     )
 
     model = DTModel(
