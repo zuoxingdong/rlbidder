@@ -18,9 +18,11 @@ CURRENT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = CURRENT_DIR.parent
 
 from rlbidder.agents.iql import IQLModel  # noqa: E402
-from rlbidder.constants import STATE_DIM, DEFAULT_SEED
+from rlbidder.constants import DEFAULT_SEED
 from rlbidder.data.data_module import OfflineDataModule  # noqa: E402
 from rlbidder.utils import CustomValidationCallback, get_progress_bar_callback, configure_logging  # noqa: E402
+
+DEFAULT_STATE_SPEC = "auctionnet_17"
 
 
 @dataclass
@@ -33,7 +35,7 @@ class DataConfig:
 
 @dataclass
 class ModelConfig:
-    state_dim: int = STATE_DIM
+    state_spec_name: str = DEFAULT_STATE_SPEC
     action_dim: int = 1
     gamma: float = 0.99
     tau: float = 0.005
@@ -124,7 +126,6 @@ def main(
     )
 
     model = IQLModel(
-        state_dim=cfg.model_cfg.state_dim,
         action_dim=cfg.model_cfg.action_dim,
         gamma=cfg.model_cfg.gamma,
         tau=cfg.model_cfg.tau,
@@ -155,6 +156,7 @@ def main(
         critic_grad_clip_norm=cfg.model_cfg.critic_grad_clip_norm,
         value_grad_clip_norm=cfg.model_cfg.value_grad_clip_norm,
         val_metric=cfg.model_cfg.val_metric,
+        state_spec_name=cfg.model_cfg.state_spec_name,
     )
 
     checkpoint_callback = ModelCheckpoint(

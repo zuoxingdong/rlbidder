@@ -18,7 +18,7 @@ torch.set_float32_matmul_precision("high")
 CURRENT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = CURRENT_DIR.parent
 
-from rlbidder.constants import NUM_TICKS, STATE_DIM, DEFAULT_SEED
+from rlbidder.constants import NUM_TICKS, DEFAULT_SEED
 from rlbidder.agents.dt import DTModel  # noqa: E402
 from rlbidder.data.data_module import OfflineDTDataModule  # noqa: E402
 from rlbidder.utils import CustomValidationCallback, get_progress_bar_callback, configure_logging  # noqa: E402
@@ -36,7 +36,7 @@ class DataConfig:
 
 @dataclass
 class ModelConfig:
-    state_dim: int = STATE_DIM
+    state_spec_name: str = DEFAULT_STATE_SPEC
     action_dim: int = 1
     seq_len: int = 20
     episode_len: int = NUM_TICKS
@@ -119,7 +119,6 @@ def main(
     )
 
     model = DTModel(
-        state_dim=cfg.model_cfg.state_dim,
         action_dim=cfg.model_cfg.action_dim,
         seq_len=cfg.model_cfg.seq_len,
         episode_len=cfg.model_cfg.episode_len,
@@ -145,6 +144,7 @@ def main(
         std_l2_coeff=cfg.model_cfg.std_l2_coeff,
         bc_alpha=cfg.model_cfg.bc_alpha,
         val_metric=cfg.model_cfg.val_metric,
+        state_spec_name=cfg.model_cfg.state_spec_name,
     )
 
     checkpoint_callback = ModelCheckpoint(

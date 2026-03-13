@@ -12,7 +12,7 @@ import torch.optim as optim
 from rlbidder.agents.base import BaseBiddingAgent
 from rlbidder.agents.dt import DTModel
 from rlbidder.agents.get_baseline_agent_configs import get_baseline_agent_configs
-from rlbidder.constants import DEFAULT_SEED, NUM_TICKS, STATE_DIM
+from rlbidder.constants import DEFAULT_SEED, NUM_TICKS
 from rlbidder.evaluation import summarize_agent_scores
 from rlbidder.models.networks import (
     EnsembledQNetwork,
@@ -27,6 +27,8 @@ from rlbidder.models.optim import (
 )
 from rlbidder.models.transformers import DecisionTransformer, DTInferenceBuffer
 from rlbidder.models.utils import extract_state_features, masked_mean
+from rlbidder.state_universe.processor import StateProcessor
+from rlbidder.state_universe.specs import get_state_spec
 
 
 class QTransformer(nn.Module):
@@ -197,7 +199,7 @@ class QTransformer(nn.Module):
 class GASModel(L.LightningModule):
     def __init__(
         self,
-        state_dim: int = STATE_DIM,
+        state_dim: int | None = None,
         action_dim: int = 1,
         seq_len: int = 20,
         episode_len: int = NUM_TICKS,
@@ -237,17 +239,22 @@ class GASModel(L.LightningModule):
         hlg_q_prior_scale: float = 40.9,
         loss_coeff_value: float = 100.0,
         loss_coeff_critic: float = 0.1,
+        state_spec_name: str = "auctionnet_17",
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
-        
+
+        spec = get_state_spec(state_spec_name)
+        self.state_processor = StateProcessor(spec)
+        active_dim = state_dim if state_dim is not None else self.state_processor.active_dim
+
         self.np_rng = np.random.Generator(np.random.PCG64())
-        
+
         # Build ensemble of subnetworks
         self.networks = nn.ModuleList(
             [
                 QTransformer(
-                    state_dim=state_dim,
+                    state_dim=active_dim,
                     action_dim=action_dim,
                     seq_len=seq_len,
                     episode_len=episode_len,
@@ -274,8 +281,6 @@ class GASModel(L.LightningModule):
         self.backbone_model = DTModel.load_from_checkpoint(
             Path(self.hparams.backbone_model_dir) / self.hparams.backbone_checkpoint_file,
             map_location=self.device,
-            state_dim=self.hparams.state_dim,
-            action_dim=1,
         )
         self.backbone_model.eval()
         self.backbone_model.freeze()
@@ -347,12 +352,15 @@ class GASModel(L.LightningModule):
         time_steps = time_steps.masked_fill(~mask.to(torch.bool), 0)  # mask out padding timesteps
         scaled_rtgs = rtgs / self.hparams.rtg_scale
 
+        # Process states for spec slicing
+        states = self.state_processor.process_training(states).spec_features
+
         # CPA-penalty reward shaping
         rewards = rewards * penalties
 
         # Scale rewards
         rewards = rewards * self.hparams.reward_scale + self.hparams.reward_bias
-        
+
         # Forward through each subnetwork and compute respective losses
         extra_infos = []
         value_losses = []
@@ -457,7 +465,6 @@ class GASModel(L.LightningModule):
                 "GAS",
                 {
                     "model": self,
-                    "state_dim": self.hparams.state_dim,
                     "target_rtg": self.hparams.target_rtg,
                     "backbone_model": self.backbone_model,
                 },
@@ -520,15 +527,12 @@ class GASModel(L.LightningModule):
         # Prevent accidental training-mode inference
         if self.training:
             raise RuntimeError("Cannot call predict in training mode. Use model.eval() before inference.")
-        # Scale states using the scalers
-        batch_size, seq_len, state_dim = states.shape
-        states = (
-            self.scalers["state_scaler"]
-            .transform(states.reshape(-1, state_dim))
-            .reshape(batch_size, seq_len, state_dim)
-        )
-        states = states * mask[..., None]
-        
+        # Process states (scale and slice) via StateProcessor
+        processed = self.state_processor.process_inference(states, device=self.device)
+        states = processed.spec_features
+        mask_t = torch.as_tensor(mask[..., None], dtype=torch.float32, device=self.device)
+        states = states * mask_t
+
         # Scale actions similarly to states
         batch_size, seq_len, action_dim = actions.shape
         actions = (
@@ -541,11 +545,10 @@ class GASModel(L.LightningModule):
         # Backbone actions are provided in RAW space
         backbone_actions_raw = backbone_actions.reshape(batch_size, action_dim)
 
-        states = torch.as_tensor(states, dtype=torch.float32, device=self.device)
         actions = torch.as_tensor(actions, dtype=torch.float32, device=self.device)
         rtgs = torch.as_tensor(rtgs, dtype=torch.float32, device=self.device)
         time_steps = torch.as_tensor(time_steps, dtype=torch.int64, device=self.device)
-        mask = torch.as_tensor(mask, dtype=torch.bool, device=self.device)
+        mask = mask_t.squeeze(-1).to(torch.bool)
         
         
         num_agents = actions.shape[0]
@@ -571,10 +574,11 @@ class GASModel(L.LightningModule):
 
         # Expand actions to include ensemble dimension
         batch_size, seq_len, action_dim = actions.shape
+        state_feature_dim = states.shape[-1]
         expanded_actions = actions.unsqueeze(1).expand(num_agents, ensemble_size, seq_len, action_dim).clone()
         # Expand other tensors similarly
         expanded_states = (
-            states.unsqueeze(1).expand(num_agents, ensemble_size, seq_len, state_dim).clone())
+            states.unsqueeze(1).expand(num_agents, ensemble_size, seq_len, state_feature_dim).clone())
         expanded_rtgs = rtgs.unsqueeze(1).expand(num_agents, ensemble_size, seq_len).clone()
         expanded_time_steps = time_steps.unsqueeze(1).expand(num_agents, ensemble_size, seq_len).clone()
         # expanded_mask = mask.unsqueeze(1).expand(num_agents, ensemble_size, seq_len).clone()
@@ -667,14 +671,20 @@ class GASModel(L.LightningModule):
     
     def on_fit_start(self) -> None:
         self.scalers = self.trainer.datamodule.scalers
-    
+        self.state_processor.attach_scaler(self.scalers["state_scaler"])
+
     def on_save_checkpoint(self, checkpoint: dict) -> None:
         if self.scalers is None:
             raise ValueError("Scalers missing: fit or assign scalers before training to enable checkpoint saving.")
         checkpoint["scalers"] = self.scalers
-    
+        checkpoint["state_processor_meta"] = self.state_processor.get_metadata()
+
     def on_load_checkpoint(self, checkpoint: dict) -> None:
         self.scalers = checkpoint["scalers"]
+        meta = checkpoint.get("state_processor_meta")
+        if meta is not None:
+            self.state_processor = StateProcessor.from_metadata(meta)
+        self.state_processor.attach_scaler(self.scalers["state_scaler"])
     
     
 class GASBiddingAgent(BaseBiddingAgent):
@@ -708,8 +718,6 @@ class GASBiddingAgent(BaseBiddingAgent):
                 backbone_model_dir=backbone_model_dir,
                 backbone_checkpoint_file=backbone_checkpoint_file,
                 map_location=device,
-                state_dim=state_dim,
-                action_dim=1,
             )
         self.model.eval()
         
@@ -724,8 +732,6 @@ class GASBiddingAgent(BaseBiddingAgent):
             self.backbone_model = DTModel.load_from_checkpoint(
                 Path(backbone_model_dir) / backbone_checkpoint_file,
                 map_location=device,
-                state_dim=state_dim,
-                action_dim=1,
             )
         self.backbone_model.eval()
         self.backbone_model.freeze()
@@ -734,7 +740,7 @@ class GASBiddingAgent(BaseBiddingAgent):
         """Reset sequence buffers for decision transformer inference (use DTInferenceBuffer)."""
         batch_size = self.num_advertisers
         seq_len = self.model.hparams.seq_len
-        state_dim = self.model.hparams.state_dim
+        state_dim = self.model.state_processor.state_dim
         action_dim = self.model.hparams.action_dim
 
         self.buffer = DTInferenceBuffer(
