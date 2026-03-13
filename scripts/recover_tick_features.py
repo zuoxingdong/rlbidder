@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import draccus
-from rlbidder.constants import CAMPAIGN_KEYS, STATE_COLS
+from rlbidder.constants import CAMPAIGN_KEYS
 from rlbidder.data.io import display_file_summary
 from rlbidder.data.preprocess import recover_tick_features
 from rlbidder.utils import configure_logging
@@ -42,7 +42,7 @@ def main(cfg: Config = Config()) -> None:
         raw_dir=raw_dir,
         output_dir=output_dir,
         campaign_keys=CAMPAIGN_KEYS,
-        state_dim=len(STATE_COLS),
+        state_dim=16,  # original raw trajectory state vector length
         fix_post_done=cfg.fix_post_done,
     )
 
