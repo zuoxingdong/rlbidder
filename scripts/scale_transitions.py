@@ -10,6 +10,7 @@ from sklearn.preprocessing import RobustScaler
 
 from rlbidder.constants import (
     CAMPAIGN_KEYS,
+    PACING_COMPLIANCE_RATIO_COL,
     REWARD_DENSE_COL,
     REWARD_SPARSE_COL,
     STATE_COLS,
@@ -21,7 +22,7 @@ from rlbidder.data.preprocess import fit_and_scale_offline_rl_transitions
 from rlbidder.data.scalers import (
     ClipTransformer,
     Log1pTransformer,
-    LogTransformer,
+    LogitTransformer,
     OrderPreservingColumnTransformer,
     ReturnScaledRewardTransformer,
     SmoothClipTransformer,
@@ -104,12 +105,8 @@ def main(cfg: Config = Config()) -> None:
     ])
 
     prob_pipeline = Pipeline([
-        ("clip01", ClipTransformer(min_value=0.0, max_value=1.0)),
-        ("log", LogTransformer(floor="auto", floor_quantile=0.03, min_floor=5e-9, eps=1.5e-9)),
-        ("robust", RobustScaler(
-            with_centering=True, with_scaling=True,
-            quantile_range=(10.0, 95.0), unit_variance=False,
-        )),
+        ("clip01", ClipTransformer(min_value=1e-6, max_value=1.0 - 1e-6)),
+        ("logit", LogitTransformer(eps=1e-6)),
         ("smooth_clip", SmoothClipTransformer(clip=10.0)),
     ])
 
@@ -120,12 +117,7 @@ def main(cfg: Config = Config()) -> None:
 
     trend_pipeline = Pipeline([
         ("symlog", SymlogTransformer(eps=1e-8)),
-        ("robust_no_center", RobustScaler(
-            with_centering=True,
-            with_scaling=False,
-            quantile_range=(13.0, 81.0),
-            unit_variance=False,
-        )),
+        ("robust", RobustScaler(with_centering=True, with_scaling=False)),
         ("smooth_clip", SmoothClipTransformer(clip=3.5)),
     ])
 
@@ -211,16 +203,15 @@ def main(cfg: Config = Config()) -> None:
         save_dir=save_dir,
     )
 
-    validate_no_nulls_polars(
-        df_scaled,
-        columns=[
-            "state", "action", "next_state",
-            "reward_dense", "reward_sparse",
-            "reward_dense_scaled", "reward_sparse_scaled",
-            "done", "cpa_compliance_ratio",
-        ],
-        label="scaled_transitions",
-    )
+    validate_cols = [
+        "state", "action", "next_state",
+        "reward_dense", "reward_sparse",
+        "reward_dense_scaled", "reward_sparse_scaled",
+        "done", "cpa_compliance_ratio",
+    ]
+    if PACING_COMPLIANCE_RATIO_COL in df_scaled.columns:
+        validate_cols.append(PACING_COMPLIANCE_RATIO_COL)
+    validate_no_nulls_polars(df_scaled, columns=validate_cols, label="scaled_transitions")
 
     display_file_summary(save_dir, "*", max_display=5)
     logger.info("RL transition data scaling process finished.")
