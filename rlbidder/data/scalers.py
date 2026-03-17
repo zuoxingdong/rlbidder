@@ -207,6 +207,34 @@ class LogTransformer(BaseEstimator, TransformerMixin):
         return self.fit(X, y).transform(X)
 
 
+class LogitTransformer(BaseEstimator, TransformerMixin):
+    """
+    Logit transform for probabilities: log(p / (1-p)).
+
+    No fit required; same mapping at train and eval (OOD-robust).
+    Use with ClipTransformer(min_value=eps, max_value=1-eps) to avoid logit(0) and logit(1).
+    """
+
+    def __init__(self, eps: float = 1e-6) -> None:
+        self.eps = float(eps)
+
+    def fit(self, X: np.ndarray, y: Any | None = None) -> Self:
+        self.is_fitted_ = True
+        return self
+
+    def transform(self, X: np.ndarray) -> np.ndarray:
+        X = np.asarray(X, dtype=np.float64)
+        p = np.clip(X, self.eps, 1.0 - self.eps)
+        return np.log(p / (1.0 - p))
+
+    def inverse_transform(self, X: np.ndarray) -> np.ndarray:
+        X = np.asarray(X, dtype=np.float64)
+        return 1.0 / (1.0 + np.exp(-np.clip(X, -500, 500)))
+
+    def fit_transform(self, X: np.ndarray, y: Any | None = None) -> np.ndarray:
+        return self.fit(X, y).transform(X)
+
+
 class LogProbTransformer(LogTransformer):
     """Convenience wrapper: LogTransformer with floor="auto"."""
 

@@ -1,4 +1,5 @@
-from rlbidder.data.data_module import OfflineDataModule, OfflineDTDataModule
+from rlbidder.data.data_module import OfflineDataModule, OfflineDTDataModule, OfflineDDDataModule
+from rlbidder.data.dd_dataset import DDDataset
 from rlbidder.data.replay_buffer import OfflineReplayBuffer
 from rlbidder.data.traj_dataset import TrajDataset
 from rlbidder.data.preprocess import (
@@ -42,7 +43,9 @@ __all__ = [
     # data modules
     "OfflineDataModule",
     "OfflineDTDataModule",
+    "OfflineDDDataModule",
     # datasets/buffers
+    "DDDataset",
     "OfflineReplayBuffer",
     "TrajDataset",
     # preprocess
@@ -67,6 +70,7 @@ __all__ = [
     "TanhTransformer",
     "Log1pTransformer",
     "LogTransformer",
+    "LogitTransformer",
     "LogProbTransformer",
     "MedianDivTransformer",
     "AffineTransformer",

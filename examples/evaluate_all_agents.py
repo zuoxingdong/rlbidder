@@ -22,19 +22,21 @@ logger.addHandler(logging.NullHandler())
 
 # All supported agent classes from evaluate_agents.py
 AGENT_CLASSES = [
-    "FixedCPABiddingAgent",
-    "ConstantBidAgent",
-    "StochasticCPABiddingAgent",
-    "ValueScaledCPABiddingAgent",
-    "BudgetPacerBiddingAgent",
-    "PIDBudgetPacerBiddingAgent",
-    "PIDCPABiddingAgent",
-    "BCBiddingAgent", 
-    "CQLBiddingAgent",
-    "IQLBiddingAgent",
+    # "FixedCPABiddingAgent",
+    # "ConstantBidAgent",
+    # "StochasticCPABiddingAgent",
+    # "ValueScaledCPABiddingAgent",
+    # "BudgetPacerBiddingAgent",
+    # "PIDBudgetPacerBiddingAgent",
+    # "PIDCPABiddingAgent",
+    # "FTRLBiddingAgent",
+    # "BCBiddingAgent",
+    # "CQLBiddingAgent",
+    # "IQLBiddingAgent",
     "DTBiddingAgent",
     "GAVEBiddingAgent",
-    "GASBiddingAgent",
+    # "GASBiddingAgent",
+    "CBDBiddingAgent",
 ]
 # Model-based agents that need checkpoints
 MODEL_BASED_AGENTS = {
@@ -44,6 +46,7 @@ MODEL_BASED_AGENTS = {
     "GAVEBiddingAgent": {"model_dir": "checkpoints/gave", "checkpoint_file": "best.ckpt"},
     "DTBiddingAgent": {"model_dir": "checkpoints/dt", "checkpoint_file": "best.ckpt"},
     "GASBiddingAgent": {"model_dir": "checkpoints/gas", "backbone_model_dir": "checkpoints/dt", "checkpoint_file": "best.ckpt"},
+    "CBDBiddingAgent": {"model_dir": "checkpoints/cbd", "checkpoint_file": "best.ckpt"},
 }
 
 
@@ -111,6 +114,8 @@ def run_evaluation(
 class EvaluateSweepConfig:
     evaluation_base_seed: int = DEFAULT_SEED
     evaluation_num_seeds: int = DEFAULT_NUM_EVAL_SEEDS
+    evaluator_type: str = "OfflineCampaignEvaluator"  # OnlineCampaignEvaluator, ParallelOnlineCampaignEvaluator, OfflineCampaignEvaluator
+    target_rtg: float = 1.0  # Target return-to-go for DT/GAVE/GAS/CBD agents
     extra_flags: list[str] = field(default_factory=list)
     working_dir: str = str(Path(__file__).parent)
 
@@ -133,6 +138,8 @@ def main(cfg: EvaluateSweepConfig = EvaluateSweepConfig()) -> None:
     eval_kwargs = {
         "evaluation.base_seed": cfg.evaluation_base_seed,
         "evaluation.num_seeds": cfg.evaluation_num_seeds,
+        "evaluation.evaluator_type": cfg.evaluator_type,
+        "agent.target_rtg": cfg.target_rtg,
     }
 
     for i, agent_class in enumerate(AGENT_CLASSES, 1):

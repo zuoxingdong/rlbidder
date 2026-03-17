@@ -30,6 +30,7 @@ dependencies = [
     "trackio>=0.19",
     "structlog>=24.4",
     "draccus>=0.8",
+    "diffusers>=0.36.0",
 ]
 keywords = [
     "reinforcement-learning",

@@ -11,6 +11,7 @@ import torch
 from rlbidder.agents import (  # noqa: E402
     BCBiddingAgent,
     BudgetPacerBiddingAgent,
+    CBDBiddingAgent,
     ConstantBidAgent,
     CQLBiddingAgent,
     DTBiddingAgent,
@@ -65,7 +66,7 @@ class EvaluationConfig:
     evaluator_type: str = "ParallelOnlineCampaignEvaluator"  # Options: OnlineCampaignEvaluator, ParallelOnlineCampaignEvaluator, OfflineCampaignEvaluator
     min_remaining_budget: float = MIN_REMAINING_BUDGET
     verbose: bool = True
-    delivery_period_indices: list[int] = field(default_factory=lambda: [14, 15])
+    delivery_period_indices: list[int] = field(default_factory=lambda: [14, 15, 16, 17, 18, 19, 20])
     budget_ratio: Optional[float] = 1.0
     cpa_ratio: Optional[float] = 1.0
     num_seeds: int = DEFAULT_NUM_EVAL_SEEDS
@@ -139,6 +140,13 @@ def create_agent_config(cfg: AgentConfig) -> tuple[type, str, dict[str, Any], di
         return (GASBiddingAgent, name, {
             "model_dir": model_dir,
             "backbone_model_dir": cfg.backbone_model_dir,
+            "checkpoint_file": cfg.checkpoint_file,
+            "target_rtg": cfg.target_rtg,
+        }, {})
+    elif cfg.agent_class == "CBDBiddingAgent":
+        name = cfg.name if cfg.name is not None else "CBD"
+        return (CBDBiddingAgent, name, {
+            "model_dir": model_dir,
             "checkpoint_file": cfg.checkpoint_file,
             "target_rtg": cfg.target_rtg,
         }, {})
