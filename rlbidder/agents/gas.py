@@ -4,16 +4,14 @@ from typing import Any, Iterable
 
 import lightning as L
 import numpy as np
-import polars as pl
 import torch
 import torch.nn as nn
 import torch.optim as optim
 
 from rlbidder.agents.base import BaseBiddingAgent
 from rlbidder.agents.dt import DTModel
-from rlbidder.agents.get_baseline_agent_configs import get_baseline_agent_configs
-from rlbidder.constants import DEFAULT_SEED, NUM_TICKS
-from rlbidder.evaluation import summarize_agent_scores
+from rlbidder.agents.logging_mixin import TrainingLogMixin
+from rlbidder.constants import NUM_TICKS
 from rlbidder.models.networks import (
     EnsembledQNetwork,
     ValueNetwork,
@@ -196,7 +194,7 @@ class QTransformer(nn.Module):
         }
 
 
-class GASModel(L.LightningModule):
+class GASModel(TrainingLogMixin, L.LightningModule):
     def __init__(
         self,
         state_dim: int | None = None,
@@ -413,22 +411,19 @@ class GASModel(L.LightningModule):
         # Logging
         with torch.no_grad():
             log_args = dict(on_step=True, on_epoch=False, prog_bar=True, logger=True)
-            log_dict = {
-                "train/total_loss": total_loss.item(),
-                "train/value_loss": value_loss.item(),
-                "train/critic_loss": critic_loss.item(),
-                "train/critic_grad_norm": critic_grad_norm.item(),
-                "train/lr": float(opt.param_groups[0]["lr"]),
-            }
-            log_dict.update({"global_step": self.global_step})
-            self.log_dict(log_dict, **log_args)
+            self.log_dict(
+                {
+                    "train/total_loss": total_loss.item(),
+                    "train/value_loss": value_loss.item(),
+                    "train/critic_loss": critic_loss.item(),
+                    "train/critic_grad_norm": critic_grad_norm.item(),
+                    "train/lr": float(opt.param_groups[0]["lr"]),
+                    "global_step": self.global_step,
+                },
+                **log_args,
+            )
             
-            # Heavy logs every log_every_n_steps on rank 0, using sequential mask like DT
-            if (
-                self.logger is not None
-                and self.trainer.is_global_zero
-                and (self.global_step % self.trainer.log_every_n_steps == 0)
-            ):
+            if self._should_log_heavy():
                 # Aggregate Q over Q-ensemble dimension to align with training loss averaging
                 extra_info = {k: torch.stack([info[k] for info in extra_infos]).flatten() for k in extra_infos[0]}
                 valid_vs = extra_info["Vs"]
@@ -450,70 +445,22 @@ class GASModel(L.LightningModule):
                     **log_args,
                 )
 
+        # No return for manual optimization
+        return None
+
     def validation_step(self, batch: Any, batch_idx: int) -> None:
         # No-op: ensure validation loop runs so on_validation_epoch_end is called
         return None
 
     def on_validation_epoch_end(self) -> None:
-        # Run expensive evaluation on rank 0, broadcast results to all ranks, then log everywhere.
-        mean_returns = 0.0
-        mean_score = 0.0
-        mean_budget_spent_ratio = 0.0
-
-        if self.trainer.is_global_zero:
-            agent_config = (
-                GASBiddingAgent,
-                "GAS",
-                {
-                    "model": self,
-                    "target_rtg": self.hparams.target_rtg,
-                    "backbone_model": self.backbone_model,
-                },
-                {},
-            )
-            all_agent_configs = get_baseline_agent_configs(seed=DEFAULT_SEED)
-
-            with torch.inference_mode():
-                (
-                    df_campaign_reports, 
-                    df_agent_summaries, 
-                    auction_histories, 
-                    agents,
-                ) = self.trainer.datamodule.evaluator.evaluate(
-                    control_agent_configs=agent_config,
-                    all_agent_configs=all_agent_configs,
-                    budget_ratio=1.0,
-                    cpa_ratio=1.0,
-                )
-                df_val = (
-                    summarize_agent_scores(df_agent_summaries, use_best_advertiser=False)
-                    .filter(pl.col("agent_name") == "GAS")
-                )
-                mean_returns = float(df_val.select("mean_returns").item())
-                mean_score = float(df_val.select("mean_score").item())
-                mean_budget_spent_ratio = float(df_val.select("mean_budget_spent_ratio").item())
-                mean_pacing_score = float(df_val.select("mean_pacing_score").item()) if "mean_pacing_score" in df_val.columns else 0.0
-
-        # Broadcast metrics from rank 0 to all ranks
-        vals = torch.tensor(
-            [mean_returns, mean_score, mean_budget_spent_ratio, mean_pacing_score], dtype=torch.float32, device=self.device
-        )
-        if torch.distributed.is_available() and torch.distributed.is_initialized():
-            vals = self.trainer.strategy.broadcast(vals, src=0)
-        mean_returns, mean_score, mean_budget_spent_ratio, mean_pacing_score = [float(x) for x in vals.tolist()]
-
-        # Log on all ranks (no further dist sync needed since values are identical)
-        self.log_dict(
+        self.log_validation_metrics(
+            GASBiddingAgent,
+            "GAS",
             {
-                "val/mean_returns": mean_returns,
-                "val/mean_score": mean_score,
-                "val/mean_budget_spent_ratio": mean_budget_spent_ratio,
-                "val/mean_pacing_score": mean_pacing_score,
+                "model": self,
+                "target_rtg": self.hparams.target_rtg,
+                "backbone_model": self.backbone_model,
             },
-            on_step=False,
-            on_epoch=True,
-            prog_bar=True,
-            logger=True,
         )
     
     @torch.inference_mode()

@@ -4,16 +4,13 @@ from typing import Any
 
 import lightning as L
 import numpy as np
-import polars as pl
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
 
 from rlbidder.agents.base import BaseBiddingAgent
-from rlbidder.agents.get_baseline_agent_configs import get_baseline_agent_configs
-from rlbidder.constants import DEFAULT_SEED, NUM_TICKS
-from rlbidder.evaluation import summarize_agent_scores
+from rlbidder.agents.logging_mixin import TrainingLogMixin
 from rlbidder.models.distributions import BiasedSoftplusNormal
 from rlbidder.models.networks import LearnableScalar, NormalHead, init_trunc_normal
 from rlbidder.models.optim import (
@@ -24,10 +21,10 @@ from rlbidder.models.optim import (
 )
 from rlbidder.models.transformers import DecisionTransformer as BaseDecisionTransformer
 from rlbidder.models.transformers import DTInferenceBuffer
+from rlbidder.constants import NUM_TICKS
 from rlbidder.models.utils import extract_state_features, masked_mean
 from rlbidder.state_universe.processor import StateProcessor
 from rlbidder.state_universe.specs import get_state_spec
-from rlbidder.utils import regression_report
 
 
 class GAVEDecisionTransformer(BaseDecisionTransformer):
@@ -182,7 +179,7 @@ class GAVEDecisionTransformer(BaseDecisionTransformer):
         return BiasedSoftplusNormal(action_mean, action_std).deterministic_sample
     
     
-class GAVEModel(L.LightningModule):
+class GAVEModel(TrainingLogMixin, L.LightningModule):
     def __init__(
         self,
         state_dim: int | None = None,
@@ -431,36 +428,16 @@ class GAVEModel(L.LightningModule):
                 **log_args,
             )
 
-            # Heavy logs only periodically on rank 0
-            if (
-                self.trainer.is_global_zero
-                and (self.global_step % self.trainer.log_every_n_steps == 0)
-                and (self.scalers is not None)
-            ):
+            if self._should_log_heavy():
                 batch_size, seq_len, action_dim = actions.shape
                 flat_mask = mask.detach().cpu().numpy().reshape(-1).astype(bool)
 
                 pred_actions = dist.deterministic_sample.detach().cpu().numpy().reshape(-1, action_dim)
                 target_actions = actions.detach().cpu().numpy().reshape(-1, action_dim)
-                explored_actions = explored_action.detach().cpu().numpy().reshape(-1, action_dim)
 
-                pred_actions_raw = self.scalers["action_scaler"].inverse_transform(pred_actions)
-                target_actions_raw = self.scalers["action_scaler"].inverse_transform(target_actions)
-                explored_actions_raw = self.scalers["action_scaler"].inverse_transform(explored_actions)
-                explore_action_diff_raw = explored_actions_raw - target_actions_raw
-
-                pred_actions_raw = pred_actions_raw[flat_mask]
-                target_actions_raw = target_actions_raw[flat_mask]
-                explore_action_diff_raw = explore_action_diff_raw[flat_mask]
-
-                self.log_dict(
-                    regression_report(
-                        y_true=target_actions_raw,
-                        y_pred=pred_actions_raw,
-                        prefix="train/raw_action/",
-                    ),
-                    **log_args,
-                )
+                target_scaled = target_actions[flat_mask]
+                pred_scaled = pred_actions[flat_mask]
+                self.log_raw_action_stats(target_scaled, pred_scaled, log_args)
 
                 # Additional stats
                 rtg_values_flat = rtg_values.detach().cpu().numpy().reshape(-1)[flat_mask]
@@ -474,10 +451,6 @@ class GAVEModel(L.LightningModule):
 
                 self.log_dict(
                     {
-                        "train/target_actions_raw/mean": float(target_actions_raw.mean()),
-                        "train/target_actions_raw/std": float(target_actions_raw.std()),
-                        "train/pred_actions_raw/mean": float(pred_actions_raw.mean()),
-                        "train/pred_actions_raw/std": float(pred_actions_raw.std()),
                         "train/target_rtgs/mean": float(target_rtgs_flat.mean()),
                         "train/target_rtgs/std": float(target_rtgs_flat.std()),
                         "train/rtg_values/mean": float(rtg_values_flat.mean()),
@@ -504,63 +477,10 @@ class GAVEModel(L.LightningModule):
         return None
 
     def on_validation_epoch_end(self) -> None:
-        # Evaluate like DT and broadcast metrics
-        mean_returns = 0.0
-        mean_score = 0.0
-        mean_budget_spent_ratio = 0.0
-
-        if self.trainer.is_global_zero:
-            agent_config = (
-                GAVEBiddingAgent,
-                "GAVE",
-                {
-                    "model": self,
-                    "state_dim": self.hparams.state_dim,
-                    "target_rtg": self.hparams.target_rtg,
-                },
-                {},
-            )
-            all_agent_configs = get_baseline_agent_configs(seed=DEFAULT_SEED)
-
-            with torch.inference_mode():
-                (
-                    df_campaign_reports, 
-                    df_agent_summaries, 
-                    auction_histories, 
-                    agents,
-                ) = self.trainer.datamodule.evaluator.evaluate(
-                    control_agent_configs=agent_config,
-                    all_agent_configs=all_agent_configs,
-                    budget_ratio=1.0,
-                    cpa_ratio=1.0,
-                )
-                df_val = (
-                    summarize_agent_scores(df_agent_summaries, use_best_advertiser=False)
-                    .filter(pl.col("agent_name") == "GAVE")
-                )
-                mean_returns = float(df_val.select("mean_returns").item())
-                mean_score = float(df_val.select("mean_score").item())
-                mean_budget_spent_ratio = float(df_val.select("mean_budget_spent_ratio").item())
-                mean_pacing_score = float(df_val.select("mean_pacing_score").item()) if "mean_pacing_score" in df_val.columns else 0.0
-
-        vals = torch.tensor(
-            [mean_returns, mean_score, mean_budget_spent_ratio, mean_pacing_score], dtype=torch.float32, device=self.device
-        )
-        if torch.distributed.is_available() and torch.distributed.is_initialized():
-            vals = self.trainer.strategy.broadcast(vals, src=0)
-        mean_returns, mean_score, mean_budget_spent_ratio, mean_pacing_score = [float(x) for x in vals.tolist()]
-
-        self.log_dict(
-            {
-                "val/mean_returns": mean_returns,
-                "val/mean_score": mean_score,
-                "val/mean_budget_spent_ratio": mean_budget_spent_ratio,
-                "val/mean_pacing_score": mean_pacing_score,
-            },
-            on_step=False,
-            on_epoch=True,
-            prog_bar=True,
-            logger=True,
+        self.log_validation_metrics(
+            GAVEBiddingAgent,
+            "GAVE",
+            {"model": self, "target_rtg": self.hparams.target_rtg},
         )
     
     @torch.inference_mode()

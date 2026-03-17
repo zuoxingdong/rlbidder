@@ -4,14 +4,12 @@ from typing import Any
 
 import lightning as L
 import numpy as np
-import polars as pl
 import torch
 import torch.optim as optim
 
 from rlbidder.agents.base import BaseBiddingAgent
-from rlbidder.agents.get_baseline_agent_configs import get_baseline_agent_configs
-from rlbidder.constants import DEFAULT_SEED, NUM_TICKS
-from rlbidder.evaluation import summarize_agent_scores
+from rlbidder.agents.logging_mixin import TrainingLogMixin
+from rlbidder.constants import NUM_TICKS
 from rlbidder.models.distributions import BiasedSoftplusNormal
 from rlbidder.models.networks import LearnableScalar, NormalHead, init_trunc_normal
 from rlbidder.models.optim import (
@@ -24,10 +22,9 @@ from rlbidder.models.transformers import DecisionTransformer, DTInferenceBuffer
 from rlbidder.models.utils import extract_state_features, masked_mean
 from rlbidder.state_universe.processor import StateProcessor
 from rlbidder.state_universe.specs import get_state_spec
-from rlbidder.utils import regression_report
 
 
-class DTModel(L.LightningModule):
+class DTModel(TrainingLogMixin, L.LightningModule):
     def __init__(
         self,
         state_dim: int | None = None,
@@ -159,8 +156,8 @@ class DTModel(L.LightningModule):
 
         states = self.state_processor.process_training(states).spec_features
 
-        # set padding timesteps to 0
-        time_steps = time_steps.masked_fill(~mask.bool(), 0)
+        # Mask out padding timesteps
+        time_steps = time_steps.masked_fill(~mask.to(torch.bool), 0)
         scaled_rtgs = rtgs / self.hparams.rtg_scale
         
         r_out, s_out, a_out = self.model(
@@ -243,49 +240,16 @@ class DTModel(L.LightningModule):
                 **log_args,
             )
 
-            # Heavy logs only every log_every_n_steps on rank 0
-            if (
-                self.logger is not None
-                and self.trainer.is_global_zero
-                and (self.global_step % self.trainer.log_every_n_steps == 0)
-                and (self.scalers is not None)
-            ):
-                # Convert to numpy and inverse transform to raw scale
+            if self._should_log_heavy():
                 batch_size, seq_len, action_dim = actions.shape
                 flat_mask = mask.detach().cpu().numpy().reshape(-1).astype(bool)
-
-                pred_actions = pi_actions.detach().cpu().numpy().reshape(-1, action_dim)
-                target_actions = actions.detach().cpu().numpy().reshape(-1, action_dim)
-
-                pred_actions_raw = self.scalers["action_scaler"].inverse_transform(pred_actions)
-                target_actions_raw = self.scalers["action_scaler"].inverse_transform(target_actions)
-
-                # Keep only valid (non-padding) positions
-                pred_actions_raw = pred_actions_raw[flat_mask]
-                target_actions_raw = target_actions_raw[flat_mask]
-
-                # Mu and Std distributions (actor outputs in policy space)
+                target_scaled = actions.detach().cpu().numpy().reshape(-1, action_dim)[flat_mask]
+                pred_scaled = pi_actions.detach().cpu().numpy().reshape(-1, action_dim)[flat_mask]
+                self.log_raw_action_stats(target_scaled, pred_scaled, log_args)
                 mu = mean.detach().cpu().numpy().reshape(-1, action_dim)[flat_mask]
                 std_vals = std.detach().cpu().numpy().reshape(-1, action_dim)[flat_mask]
-
-                # Log regression metrics in raw action space
-                self.log_dict(
-                    regression_report(
-                        y_true=target_actions_raw,
-                        y_pred=pred_actions_raw,
-                        prefix="train/raw_action/",
-                    ),
-                    **log_args,
-                )
-
-                # Additional raw-scale stats
                 self.log_dict(
                     {
-                        "train/target_actions_raw/mean": float(target_actions_raw.mean()),
-                        "train/target_actions_raw/std": float(target_actions_raw.std()),
-                        "train/pred_actions_raw/mean": float(pred_actions_raw.mean()),
-                        "train/pred_actions_raw/std": float(pred_actions_raw.std()),
-                        # Mu/Std summary stats (actor space)
                         "train/mu/mean": float(mu.mean()),
                         "train/mu/std": float(mu.std()),
                         "train/std/mean": float(std_vals.mean()),
@@ -293,69 +257,19 @@ class DTModel(L.LightningModule):
                     },
                     **log_args,
                 )
-            
+
+        # No return for manual optimization
+        return None
+
     def validation_step(self, batch: Any, batch_idx: int) -> None:
         # No-op: ensure validation loop runs so on_validation_epoch_end is called
         return None
 
     def on_validation_epoch_end(self) -> None:
-        # Run expensive evaluation on rank 0, broadcast results to all ranks, then log everywhere.
-        mean_returns = 0.0
-        mean_score = 0.0
-        mean_budget_spent_ratio = 0.0
-
-        if self.trainer.is_global_zero:
-            agent_config = (
-                DTBiddingAgent,
-                "DT",
-                {
-                    "model": self,
-                    "target_rtg": self.hparams.target_rtg,
-                },
-                {},
-            )
-            all_agent_configs = get_baseline_agent_configs(seed=DEFAULT_SEED)
-            with torch.inference_mode():
-                (
-                    df_campaign_reports,
-                    df_agent_summaries,
-                    auction_histories,
-                    agents,
-                ) = self.trainer.datamodule.evaluator.evaluate(
-                    control_agent_configs=agent_config,
-                    all_agent_configs=all_agent_configs,
-                    budget_ratio=1.0,
-                    cpa_ratio=1.0,
-                )
-                df_val = (
-                    summarize_agent_scores(df_agent_summaries, use_best_advertiser=False)
-                    .filter(pl.col("agent_name") == "DT")
-                )
-                mean_returns = float(df_val.select("mean_returns").item())
-                mean_score = float(df_val.select("mean_score").item())
-                mean_budget_spent_ratio = float(df_val.select("mean_budget_spent_ratio").item())
-                mean_pacing_score = float(df_val.select("mean_pacing_score").item()) if "mean_pacing_score" in df_val.columns else 0.0
-
-        # Broadcast metrics from rank 0 to all ranks
-        vals = torch.tensor(
-            [mean_returns, mean_score, mean_budget_spent_ratio, mean_pacing_score], dtype=torch.float32, device=self.device
-        )
-        if torch.distributed.is_available() and torch.distributed.is_initialized():
-            vals = self.trainer.strategy.broadcast(vals, src=0)
-        mean_returns, mean_score, mean_budget_spent_ratio, mean_pacing_score = [float(x) for x in vals.tolist()]
-
-        # Log on all ranks (no further dist sync needed since values are identical)
-        self.log_dict(
-            {
-                "val/mean_returns": mean_returns,
-                "val/mean_score": mean_score,
-                "val/mean_budget_spent_ratio": mean_budget_spent_ratio,
-                "val/mean_pacing_score": mean_pacing_score,
-            },
-            on_step=False,
-            on_epoch=True,
-            prog_bar=True,
-            logger=True,
+        self.log_validation_metrics(
+            DTBiddingAgent,
+            "DT",
+            {"model": self, "target_rtg": self.hparams.target_rtg},
         )
     
     @torch.inference_mode()

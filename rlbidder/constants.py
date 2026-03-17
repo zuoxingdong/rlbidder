@@ -3,7 +3,7 @@
 # ============================================================================
 DEFAULT_SEED = 42
 DEFAULT_NUM_EVAL_SEEDS = 3
-DEFAULT_VAL_PERIODS: list[int] = [14, 15]
+DEFAULT_VAL_PERIODS: list[int] = [7, 8]
 
 # ============================================================================
 # Feature Configuration — derived from state_universe

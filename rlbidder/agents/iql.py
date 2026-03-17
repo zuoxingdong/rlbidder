@@ -5,14 +5,11 @@ from typing import Any
 
 import lightning as L
 import numpy as np
-import polars as pl
 import torch
 import torch.optim as optim
 
 from rlbidder.agents.base import BaseBiddingAgent
-from rlbidder.agents.get_baseline_agent_configs import get_baseline_agent_configs
-from rlbidder.constants import DEFAULT_SEED, NUM_TICKS
-from rlbidder.evaluation import summarize_agent_scores
+from rlbidder.agents.logging_mixin import TrainingLogMixin
 from rlbidder.models.distributions import BiasedSoftplusNormal
 from rlbidder.models.networks import (
     EnsembledQNetwork,
@@ -26,13 +23,13 @@ from rlbidder.models.optim import (
     clip_grad_norm_fast,
     fix_global_step_for_multi_optimizers,
 )
+from rlbidder.constants import NUM_TICKS
 from rlbidder.models.utils import extract_state_features, grad_total_norm
 from rlbidder.state_universe.processor import StateProcessor
 from rlbidder.state_universe.specs import get_state_spec
-from rlbidder.utils import regression_report
 
 
-class IQLModel(L.LightningModule):
+class IQLModel(TrainingLogMixin, L.LightningModule):
     def __init__(
         self,
         state_dim: int | None = None,
@@ -452,27 +449,19 @@ class IQLModel(L.LightningModule):
             **log_args,
         )
 
-        # heavy logs only every log_every_n_steps on rank 0 and when scalers are available
-        if (
-            self.logger is not None
-            and self.trainer.is_global_zero
-            and (self.global_step % self.trainer.log_every_n_steps == 0)
-            and (self.scalers is not None)
-        ):
+        if self._should_log_heavy():
             with torch.no_grad():
-                target_actions_raw = self.scalers["action_scaler"].inverse_transform(actions.detach().cpu().numpy())
-                pred_actions_raw = self.scalers["action_scaler"].inverse_transform(
+                self.log_raw_action_stats(
+                    actions.detach().cpu().numpy(),
+                    actor_extra_info["pi_actions"].detach().cpu().numpy(),
+                    log_args,
+                )
+                target_raw = self.scalers["action_scaler"].inverse_transform(actions.detach().cpu().numpy())
+                pred_raw = self.scalers["action_scaler"].inverse_transform(
                     actor_extra_info["pi_actions"].detach().cpu().numpy()
                 )
-                raw_action_diff = target_actions_raw - pred_actions_raw
-
-                # Aggregate heavy scalar logs
                 log_dict = {
-                    "train/target_actions_raw/mean": float(target_actions_raw.mean()),
-                    "train/target_actions_raw/std": float(target_actions_raw.std()),
-                    "train/pred_actions_raw/mean": float(pred_actions_raw.mean()),
-                    "train/pred_actions_raw/std": float(pred_actions_raw.std()),
-                    "train/raw_action_diff/mean": float(raw_action_diff.mean()),
+                    "train/raw_action_diff/mean": float((target_raw - pred_raw).mean()),
                     "train/Vs/mean": float(value_extra_info["Vs"].mean()),
                     "train/Vs/std": float(value_extra_info["Vs"].std()),
                     "train/Advs/mean": float(value_extra_info["Advs"].mean()),
@@ -481,98 +470,29 @@ class IQLModel(L.LightningModule):
                     "train/Qs/std": float(critic_extra_info["Qs"].std()),
                     "train/td_targets/mean": float(critic_extra_info["td_targets"].mean()),
                     "train/td_targets/std": float(critic_extra_info["td_targets"].std()),
-                    # Fractions of TD targets that hit HL-Gauss support edges (diagnose clipping)
                     "train/td_edge_hi": float(
-                        (critic_extra_info["td_targets"] >= self.qf.hlg_loss.vmax)
-                        .float()
-                        .mean()
+                        (critic_extra_info["td_targets"] >= self.qf.hlg_loss.vmax).float().mean()
                     ),
                     "train/td_edge_lo": float(
-                        (critic_extra_info["td_targets"] <= self.qf.hlg_loss.vmin)
-                        .float()
-                        .mean()
+                        (critic_extra_info["td_targets"] <= self.qf.hlg_loss.vmin).float().mean()
                     ),
                     "train/pi_logprobs/mean": float(actor_extra_info["pi_logprobs"].mean()),
                     "train/bc_logprob/mean": float(actor_extra_info["bc_logprob"].mean()),
                 }
-                # Add optional metrics if they exist
                 for key in ["g_Q_norm", "g_E_norm", "alpha_ratio"]:
                     if key in actor_extra_info:
                         log_dict[f"train/{key}"] = float(actor_extra_info[key])
-                
                 self.log_dict(log_dict, **log_args)
 
-                # Regression report for raw action predictions
-                self.log_dict(
-                    regression_report(
-                        y_true=target_actions_raw,
-                        y_pred=pred_actions_raw,
-                        prefix="train/raw_action/",
-                    ),
-                    **log_args,
-                )
+        # No return for manual optimization
+        return None
 
     def validation_step(self, batch: Any, batch_idx: int) -> None:
         # No-op: ensure validation loop runs so on_validation_epoch_end is called
         return None
 
     def on_validation_epoch_end(self) -> None:
-        # Evaluate via OnlineCampaignEvaluator on rank 0 and broadcast results
-        mean_returns = 0.0
-        mean_score = 0.0
-        mean_budget_spent_ratio = 0.0
-
-        if self.trainer.is_global_zero:
-            agent_config = (
-                IQLBiddingAgent,
-                "IQL",
-                {"model": self},
-                {},
-            )
-            all_agent_configs = get_baseline_agent_configs(seed=DEFAULT_SEED)
-
-            with torch.inference_mode():
-                (
-                    df_campaign_reports,
-                    df_agent_summaries,
-                    auction_histories,
-                    agents,
-                ) = self.trainer.datamodule.evaluator.evaluate(
-                    control_agent_configs=agent_config,
-                    all_agent_configs=all_agent_configs,
-                    budget_ratio=1.0,
-                    cpa_ratio=1.0,
-                )
-                df_val = (
-                    summarize_agent_scores(df_agent_summaries, use_best_advertiser=False)
-                    .filter(pl.col("agent_name") == "IQL")
-                )
-                mean_returns = float(df_val.select("mean_returns").item())
-                mean_score = float(df_val.select("mean_score").item())
-                mean_budget_spent_ratio = float(df_val.select("mean_budget_spent_ratio").item())
-                mean_pacing_score = float(df_val.select("mean_pacing_score").item()) if "mean_pacing_score" in df_val.columns else 0.0
-
-        # Broadcast metrics from rank 0 to all ranks
-        vals = torch.tensor(
-            [mean_returns, mean_score, mean_budget_spent_ratio, mean_pacing_score], dtype=torch.float32, device=self.device
-        )
-        if torch.distributed.is_available() and torch.distributed.is_initialized():
-            vals = self.trainer.strategy.broadcast(vals, src=0)
-        mean_returns, mean_score, mean_budget_spent_ratio, mean_pacing_score = [float(x) for x in vals.tolist()]
-
-        # Log on all ranks (no further dist sync needed since values are identical)
-        self.log_dict(
-            {
-                "val/mean_returns": mean_returns,
-                "val/mean_score": mean_score,
-                "val/mean_budget_spent_ratio": mean_budget_spent_ratio,
-                "val/mean_pacing_score": mean_pacing_score,
-            },
-            on_step=False,
-            on_epoch=True,
-            prog_bar=True,
-            logger=True,
-        )
+        self.log_validation_metrics(IQLBiddingAgent, "IQL", {"model": self})
         
     @torch.inference_mode()
     def predict(self, state: np.ndarray) -> np.ndarray:
