@@ -19,9 +19,10 @@ CURRENT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = CURRENT_DIR.parent
 
 from rlbidder.constants import NUM_TICKS, DEFAULT_SEED, DEFAULT_VAL_PERIODS
+DEFAULT_STATE_SPEC = "auctionnet_17"
 from rlbidder.agents.dt import DTModel  # noqa: E402
 from rlbidder.data.data_module import OfflineDTDataModule  # noqa: E402
-from rlbidder.utils import CustomValidationCallback, get_progress_bar_callback, configure_logging  # noqa: E402
+from rlbidder.utils import CustomValidationCallback, MultiObjectiveMonitorCallback, get_progress_bar_callback, configure_logging  # noqa: E402
 
 
 @dataclass
@@ -185,6 +186,10 @@ def main(
         initial_validation_steps=cfg.train_cfg.initial_validation_steps,
         val_check_interval=cfg.train_cfg.val_check_interval,
     )
+    mo_callback = MultiObjectiveMonitorCallback(
+        obj0_key="val/mean_returns",
+        obj1_key="val/mean_score",
+    )
 
     trainer = L.Trainer(
         logger=logger,
@@ -196,6 +201,7 @@ def main(
         num_sanity_val_steps=0,  # skip sanity check
         callbacks=[
             custom_validation_callback,
+            mo_callback,
             checkpoint_callback,
             checkpoint_epoch_cb,
             early_stopping_callback,
