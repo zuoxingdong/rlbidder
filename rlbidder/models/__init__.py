@@ -31,6 +31,7 @@ from rlbidder.models.utils import (
     grad_total_norm,
     extract_state_features,
 )
+from rlbidder.models.diffusion import CBDConfig, CBDDiffuser, InverseDynamicsModel
 
 __all__ = [
     # submodules
@@ -72,5 +73,8 @@ __all__ = [
     "masked_mean",
     "grad_total_norm",
     "extract_state_features",
+    "CBDConfig",
+    "CBDDiffuser",
+    "InverseDynamicsModel",
 ]
 

@@ -15,6 +15,7 @@ from torch.utils.data import (
 )
 
 from rlbidder.data.traj_dataset import TrajDataset
+from rlbidder.data.dd_dataset import DDDataset
 from rlbidder.data.replay_buffer import OfflineReplayBuffer
 from rlbidder.constants import DEFAULT_SEED, DEFAULT_NUM_EVAL_SEEDS, TRAIN_FILE_PREFIX
 from rlbidder.evaluation import OfflineCampaignEvaluator, OnlineCampaignEvaluator
@@ -349,6 +350,154 @@ class OfflineDTDataModule(L.LightningDataModule):
         self.state_scaler = joblib.load(scaler_dir / "state_scaler.joblib")
         self.action_scaler = joblib.load(scaler_dir / "action_scaler.joblib")
         # Load the appropriate reward scaler based on reward_type
+        reward_scaler_file = f"reward_{self.reward_type}_scaler.joblib"
+        self.reward_scaler = joblib.load(scaler_dir / reward_scaler_file)
+        print(f"Scalers loaded successfully. Using {reward_scaler_file} for reward scaling.")
+
+
+class OfflineDDDataModule(L.LightningDataModule):
+    """Data module for CBD/Decision Diffuser training.
+
+    Uses trajectories.npz (same format as OfflineDTDataModule).
+    """
+
+    def __init__(
+        self,
+        dd_traj_path: str | Path,
+        data_dir: str | Path,
+        scaler_dir: str | Path,
+        seq_len: int,
+        seed: int,
+        batch_size: int = 256,
+        reward_type: str = "dense",
+        val_periods: list[int] = [7, 8],
+        evaluator_type: str = "offline",  # "offline" | "online" for validation
+        normalize_states: bool = True,
+        eps: float = 1e-6,
+        state_spec_name: str | None = None,
+    ) -> None:
+        super().__init__()
+        self.dd_traj_path = dd_traj_path
+        self.data_dir = Path(data_dir)
+        self.scaler_dir = Path(scaler_dir)
+        self.seq_len = seq_len
+        self.seed = seed
+        self.batch_size = batch_size
+        self.reward_type = reward_type
+        self.val_periods = val_periods
+        self.evaluator_type = evaluator_type
+        self.normalize_states = normalize_states
+        self.eps = eps
+        self.state_spec_name = state_spec_name
+
+        self.state_scaler = None
+        self.action_scaler = None
+        self.reward_scaler = None
+        self.minmax_stats = {}
+
+        self.load_scalers(self.scaler_dir)
+
+    def prepare_data(self) -> None:
+        self.val_period = self.val_periods
+        logger.info("Validation period: %s", self.val_period)
+
+        if self.evaluator_type == "offline":
+            self.evaluator = OfflineCampaignEvaluator(
+                data_dir=self.data_dir,
+                min_remaining_budget=0.1,
+                delivery_period_indices=self.val_periods,
+                base_seed=DEFAULT_SEED,
+                num_seeds=DEFAULT_NUM_EVAL_SEEDS,
+                verbose=True,
+            )
+            logger.info("OfflineCampaignEvaluator initialized.")
+        elif self.evaluator_type == "online":
+            self.evaluator = OnlineCampaignEvaluator(
+                data_dir=self.data_dir,
+                min_remaining_budget=0.1,
+                delivery_period_indices=self.val_periods,
+                base_seed=DEFAULT_SEED,
+                num_seeds=DEFAULT_NUM_EVAL_SEEDS,
+                verbose=True,
+            )
+            logger.info("OnlineCampaignEvaluator initialized.")
+        else:
+            raise ValueError(
+                f"evaluator_type must be 'offline' or 'online', got: {self.evaluator_type!r}"
+            )
+
+    def setup(self, stage: str) -> None:
+        if stage == "fit":
+            self.train_dataset = DDDataset(
+                traj_path=self.dd_traj_path,
+                seq_len=self.seq_len,
+                normalize_states=self.normalize_states,
+                eps=self.eps,
+                state_spec_name=self.state_spec_name,
+            )
+            self.minmax_stats = {
+                "S_min": self.train_dataset.S_min,
+                "S_max": self.train_dataset.S_max,
+                "R_min": self.train_dataset.R_min,
+                "R_max": self.train_dataset.R_max,
+            }
+            self.val_dataset = TensorDataset(torch.tensor(self.val_period))
+        elif stage == "validate":
+            pass
+        else:
+            raise ValueError(f"Unknown stage: {stage}")
+
+    def train_dataloader(self) -> DataLoader:
+        # Match DT: one epoch = traj_lens.sum() samples (timestep-equivalent batches per epoch)
+        num_samples_per_epoch = int(self.train_dataset.traj_lens.sum())
+        sampler = WeightedRandomSampler(
+            weights=self.train_dataset.sample_prob,
+            num_samples=num_samples_per_epoch,
+            replacement=True,
+        )
+        batch_sampler = BatchSampler(
+            sampler=sampler,
+            batch_size=self.batch_size,
+            drop_last=False,
+        )
+        return DataLoader(
+            self.train_dataset,
+            batch_sampler=batch_sampler,
+            num_workers=8,
+            pin_memory=True,
+            persistent_workers=True,
+            prefetch_factor=32,
+        )
+
+    def val_dataloader(self) -> DataLoader:
+        return DataLoader(
+            self.val_dataset,
+            batch_size=len(self.val_period),
+            shuffle=False,
+            num_workers=1,
+            persistent_workers=True,
+        )
+
+    @property
+    def scalers(self) -> dict[str, Any]:
+        return {
+            "state_scaler": self.state_scaler,
+            "action_scaler": self.action_scaler,
+            "reward_scaler": self.reward_scaler,
+            "minmax_stats": self.minmax_stats,
+        }
+
+    def dump_scalers(self, scaler_dir: str | Path) -> None:
+        Path(scaler_dir).mkdir(parents=True, exist_ok=True)
+        joblib.dump(self.state_scaler, scaler_dir / "state_scaler.joblib")
+        joblib.dump(self.action_scaler, scaler_dir / "action_scaler.joblib")
+        reward_scaler_file = f"reward_{self.reward_type}_scaler.joblib"
+        joblib.dump(self.reward_scaler, scaler_dir / reward_scaler_file)
+
+    def load_scalers(self, scaler_dir: str | Path) -> None:
+        scaler_dir = Path(scaler_dir)
+        self.state_scaler = joblib.load(scaler_dir / "state_scaler.joblib")
+        self.action_scaler = joblib.load(scaler_dir / "action_scaler.joblib")
         reward_scaler_file = f"reward_{self.reward_type}_scaler.joblib"
         self.reward_scaler = joblib.load(scaler_dir / reward_scaler_file)
         print(f"Scalers loaded successfully. Using {reward_scaler_file} for reward scaling.")
