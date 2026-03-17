@@ -333,9 +333,10 @@ def create_training_data_for_all_periods(
                 .over(["deliveryPeriodIndex", "advertiserNumber"], order_by="timeStepIndex", descending=False)
             ),
         )
+        lf = lf.pipe(calculate_terminal_pacing_penalty)
         lf = build_state_column(lf)
         lf = build_next_state_column(lf, campaign_keys)
-        lf = lf.select(campaign_keys + ["timeStepIndex", "state", "reward_sparse", "reward_dense", "cost", "action", "next_state", "done", "cpa_compliance_ratio"])
+        lf = lf.select(campaign_keys + ["timeStepIndex", "state", "reward_sparse", "reward_dense", "cost", "action", "next_state", "done", "cpa_compliance_ratio", PACING_COMPLIANCE_RATIO_COL])
 
         lf_final = lf.sort(campaign_keys + [TIME_STEP_COL])
         lf_final.sink_parquet(out_path, lazy=False, mkdir=True)
@@ -678,6 +679,7 @@ def create_training_data_from_recovered_ticks(
                 )
             ),
         )
+        lf = lf.pipe(calculate_terminal_pacing_penalty)
 
         lf = build_state_column(lf)
         lf = build_next_state_column(lf, campaign_keys)
@@ -694,6 +696,7 @@ def create_training_data_from_recovered_ticks(
                 "next_state",
                 "done",
                 "cpa_compliance_ratio",
+                PACING_COMPLIANCE_RATIO_COL,
             ]
         )
 
@@ -731,14 +734,12 @@ def fit_and_scale_offline_rl_transitions(
     save_dir = Path(save_dir)
     if not save_dir.exists():
         save_dir.mkdir(parents=True, exist_ok=True)
-    
-    df = (
-        lf
-        .select(
-            campaign_keys + [time_step_col, "state", "action", "reward_dense", "reward_sparse", "next_state", "done", "cpa_compliance_ratio"]
-        )
-        .collect()
-    )
+
+    select_cols = campaign_keys + [time_step_col, "state", "action", "reward_dense", "reward_sparse", "next_state", "done", "cpa_compliance_ratio"]
+    schema = lf.collect_schema()
+    if PACING_COMPLIANCE_RATIO_COL in schema.names():
+        select_cols = select_cols + [PACING_COMPLIANCE_RATIO_COL]
+    df = lf.select(select_cols).collect()
 
     logger.debug("Fitting and transforming state...")
     scaled_state = state_scaler.fit_transform(df["state"].to_numpy())
@@ -768,23 +769,20 @@ def fit_and_scale_offline_rl_transitions(
 
     # Merge campaign/time columns and scaled data horizontally
     df_campaign = df[campaign_keys + [time_step_col]]
-    df_scaled = pl.concat(
-        [
-            df_campaign, 
-            pl.from_dict({
-                "state": scaled_state,
-                "action": scaled_action,
-                "reward_dense": df["reward_dense"],
-                "reward_dense_scaled": scaled_reward_dense,
-                "reward_sparse": df["reward_sparse"],
-                "reward_sparse_scaled": scaled_reward_sparse,
-                "next_state": scaled_next_state,
-                "done": df["done"],
-                "cpa_compliance_ratio": df["cpa_compliance_ratio"],
-            })
-        ],
-        how="horizontal",
-    )
+    out_dict: dict[str, pl.Series | np.ndarray] = {
+        "state": scaled_state,
+        "action": scaled_action,
+        "reward_dense": df["reward_dense"],
+        "reward_dense_scaled": scaled_reward_dense,
+        "reward_sparse": df["reward_sparse"],
+        "reward_sparse_scaled": scaled_reward_sparse,
+        "next_state": scaled_next_state,
+        "done": df["done"],
+        "cpa_compliance_ratio": df["cpa_compliance_ratio"],
+    }
+    if PACING_COMPLIANCE_RATIO_COL in df.columns:
+        out_dict[PACING_COMPLIANCE_RATIO_COL] = df[PACING_COMPLIANCE_RATIO_COL]
+    df_scaled = pl.concat([df_campaign, pl.from_dict(out_dict)], how="horizontal")
 
     logger.info("Saving fitted scalers to: %s", save_dir)
     logger.debug("State scaler: %s", state_scaler)
@@ -858,41 +856,55 @@ def build_dt_trajectory_dataset(
     reward_type: str = "reward_sparse",
     use_scaled_reward: bool = False,
     beta: float = 2.0,
+    pacing_beta: float = 0.0,
 ) -> None:
     """Build Decision Transformer trajectory dataset from parquet files.
-    
+
     Args:
         parquet_path: Path to input parquet files
         output_path: Path to save output npz file
         campaign_keys: List of campaign key columns
         reward_type: Type of reward column to use (default: "reward_sparse")
         use_scaled_reward: Whether to use the scaled reward column (default: False).
+        beta: CPA penalty exponent (default: 2.0).
+        pacing_beta: Pacing penalty exponent; 0 disables pacing penalty (default: 0.0).
     """
-    
     logger.info("Scanning parquet files from: %s", parquet_path)
     lf = pl.scan_parquet(parquet_path)
+    schema = lf.collect_schema()
+    has_pacing = PACING_COMPLIANCE_RATIO_COL in schema.names()
+
     logger.info("Sorting and grouping data...")
     reward_column = f"{reward_type}_scaled" if use_scaled_reward else reward_type
+
+    cpa_penalty_expr = (
+        pl.when(pl.col(CPA_COMPLIANCE_RATIO_COL) > 0)
+        .then(pl.col(CPA_COMPLIANCE_RATIO_COL).clip(0, 1).pow(beta))
+        .otherwise(1.0)
+    )
+    if has_pacing and pacing_beta > 0:
+        pacing_penalty_expr = pl.col(PACING_COMPLIANCE_RATIO_COL).clip(0, 1).pow(pacing_beta)
+        penalty_expr = (cpa_penalty_expr * pacing_penalty_expr).alias("penalty")
+    else:
+        penalty_expr = cpa_penalty_expr.alias("penalty")
+
+    agg_exprs = [
+        pl.col(STATE_ARRAY_COL),
+        pl.col(ACTION_COL),
+        pl.col(REWARD_SPARSE_COL),
+        pl.col(reward_column).alias("reward"),
+        pl.col(DONE_COL),
+        pl.len().alias("traj_len"),
+        penalty_expr,
+        pl.col(CPA_COMPLIANCE_RATIO_COL),
+    ]
+    select_cols = [STATE_ARRAY_COL, ACTION_COL, REWARD_SPARSE_COL, "reward", DONE_COL, "traj_len", "penalty", CPA_COMPLIANCE_RATIO_COL]
+
     states, actions, rewards_sparse, rewards, dones, traj_lens, penalties, cpa_compliance_ratios = (
-        lf
-        .sort(campaign_keys + [TIME_STEP_COL])
+        lf.sort(campaign_keys + [TIME_STEP_COL])
         .group_by(campaign_keys)
-        .agg([
-            pl.col(STATE_ARRAY_COL),
-            pl.col(ACTION_COL),
-            pl.col(REWARD_SPARSE_COL),
-            pl.col(reward_column).alias("reward"),
-            pl.col(DONE_COL),
-            pl.len().alias("traj_len"),
-            (
-                pl.when(pl.col(CPA_COMPLIANCE_RATIO_COL) > 0)
-                .then((pl.col(CPA_COMPLIANCE_RATIO_COL).clip(0, 1).pow(beta)))
-                .otherwise(1.0)
-                .alias("penalty")
-            ),
-            pl.col(CPA_COMPLIANCE_RATIO_COL),
-        ])
-        .select([STATE_ARRAY_COL, ACTION_COL, REWARD_SPARSE_COL, "reward", DONE_COL, "traj_len", "penalty", CPA_COMPLIANCE_RATIO_COL])
+        .agg(agg_exprs)
+        .select(select_cols)
         .collect()
         .to_numpy()
         .T

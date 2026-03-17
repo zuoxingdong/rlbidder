@@ -131,3 +131,30 @@ def summarize_agent_scores(
     if return_intermediate:
         return df_summary, df_per_rotation
     return df_summary
+
+
+def build_period_agent_table(
+    df: pl.DataFrame,
+    value_col: str = "mean_score",
+    period_col: str = "period",
+    agent_col: str = "agent_name",
+    decimals: int = 2,
+) -> pl.DataFrame:
+    """Pivot to paper-style table: Method × Period, columns low→high, agents by avg score low→high."""
+    pivot = df.pivot(
+        index=agent_col,
+        on=period_col,
+        values=value_col,
+        aggregate_function="mean",
+    )
+    period_cols = sorted([c for c in pivot.columns if c != agent_col])
+    pivot = pivot.select([agent_col] + period_cols)
+    # Sort agents by mean across periods (low → high, top → bottom)
+    avg_col = "avg"
+    pivot = pivot.with_columns(
+        pl.concat_list(pl.col(c) for c in period_cols).list.mean().alias(avg_col)
+    ).sort(avg_col)
+    return pivot.with_columns(
+        [pl.col(c).round(decimals) for c in period_cols]
+        + [pl.col(avg_col).round(decimals)]
+    ).select([agent_col] + period_cols + [avg_col])
