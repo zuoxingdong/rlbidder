@@ -4,16 +4,13 @@ from typing import Any
 
 import lightning as L
 import numpy as np
-import polars as pl
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
 
 from rlbidder.agents.base import BaseBiddingAgent
-from rlbidder.agents.get_baseline_agent_configs import get_baseline_agent_configs
-from rlbidder.constants import DEFAULT_SEED, NUM_TICKS
-from rlbidder.evaluation import summarize_agent_scores
+from rlbidder.agents.logging_mixin import TrainingLogMixin
 from rlbidder.models.distributions import BiasedSoftplusNormal
 from rlbidder.models.networks import LearnableScalar, NormalHead, init_trunc_normal
 from rlbidder.models.optim import (
@@ -24,10 +21,10 @@ from rlbidder.models.optim import (
 )
 from rlbidder.models.transformers import DecisionTransformer as BaseDecisionTransformer
 from rlbidder.models.transformers import DTInferenceBuffer
+from rlbidder.constants import NUM_TICKS
 from rlbidder.models.utils import extract_state_features, masked_mean
-from rlbidder.state_universe.processor import StateProcessor
+from rlbidder.state_universe.universe import StateUniverse
 from rlbidder.state_universe.specs import get_state_spec
-from rlbidder.utils import regression_report
 
 
 class GAVEDecisionTransformer(BaseDecisionTransformer):
@@ -41,17 +38,11 @@ class GAVEDecisionTransformer(BaseDecisionTransformer):
         intermediate_size: int = 512,
         num_layers: int = 6,
         num_heads: int = 8,
-        attention_dropout: float = 0.1,
-        residual_dropout: float = 0.1,
-        embedding_dropout: float = 0.1,
-        # GAVE-specific
-        beta_temperature: float = 5.0,
-        gate_amp: float = 0.2,
-        hlg_rtg_num_atoms: int = 251,
-        hlg_rtg_vmin: float = 0.0,
-        hlg_rtg_vmax: float = 1.0,
-        hlg_rtg_sigma_to_bin_width_ratio: float = 0.75,
-        hlg_rtg_prior_scale: float = 40.9,
+        # GAVE-specific: gate range is [1-gate_amp, 1+gate_amp]
+        # Reference uses sigmoid(x)+0.5 → range (0.5, 1.5), so gate_amp=0.5
+        beta_temperature: float = 1.0,
+        gate_amp: float = 0.5,
+        std_softplus_bias: float = 1.38,
     ) -> None:
         super().__init__(
             state_dim=state_dim,
@@ -62,9 +53,6 @@ class GAVEDecisionTransformer(BaseDecisionTransformer):
             intermediate_size=intermediate_size,
             num_layers=num_layers,
             num_heads=num_heads,
-            attention_dropout=attention_dropout,
-            residual_dropout=residual_dropout,
-            embedding_dropout=embedding_dropout,
         )
 
         self.beta_temperature = beta_temperature
@@ -74,11 +62,8 @@ class GAVEDecisionTransformer(BaseDecisionTransformer):
         self.action_head = NormalHead(
             in_features=embedding_dim,
             out_features=action_dim,
-            bias=True,
+            std_softplus_bias=std_softplus_bias,
             std_softplus_min=1e-2,
-            std_softplus_bias=0.1,
-            std_min=1e-2,
-            std_max=1.0,
         )
         # Scalar RTG value head (Huber/MSE style)
         self.rtg_head = nn.Sequential(
@@ -157,7 +142,12 @@ class GAVEDecisionTransformer(BaseDecisionTransformer):
             rtg_values = self.rtg_head(a_out)
 
             beta_logits = self.beta_head(s_out)
-            # Main path: scaled-sigmoid exploration on positive action space
+            # Main path: scaled-sigmoid exploration on positive action space.
+            # Exploration base is the dataset action labels (behavioral policy), matching the
+            # GAVE paper design. The goal is to find nearby perturbations of the demonstrated
+            # actions that the transformer predicts to yield higher RTG, then steer the BC
+            # distribution toward those better-performing neighbors. The exploration is
+            # training-only; at inference the model outputs its already-shaped distribution.
             s, explored_action = self._explore_scaled_sigmoid(actions=actions, beta_logits=beta_logits)
 
             # Re-run with explored actions to obtain explored RTG predictions
@@ -182,7 +172,7 @@ class GAVEDecisionTransformer(BaseDecisionTransformer):
         return BiasedSoftplusNormal(action_mean, action_std).deterministic_sample
     
     
-class GAVEModel(L.LightningModule):
+class GAVEModel(TrainingLogMixin, L.LightningModule):
     def __init__(
         self,
         state_dim: int | None = None,
@@ -193,47 +183,38 @@ class GAVEModel(L.LightningModule):
         intermediate_size: int = 512,
         num_layers: int = 6,
         num_heads: int = 8,
-        attention_dropout: float = 0.1,
-        residual_dropout: float = 0.1,
-        embedding_dropout: float = 0.1,
         max_action: float = 1.0,
         lr: float = 1e-4,
         weight_decay: float = 0.0,
         rtg_scale: float = 46.0,  # scale for returns-to-go
         target_rtg: float = 2.0,  # target return-to-go for evaluation
-        expectile: float = 0.7,
-        time_dim: int = 512,
-        beta_temperature: float = 50.0,
-        gate_amp: float = 0.01,
-        # HLG hyperparameters
-        hlg_rtg_num_atoms: int = 101,
-        hlg_rtg_vmin: float = 0.0,
-        hlg_rtg_vmax: float = 20.0,
-        hlg_rtg_sigma_to_bin_width_ratio: float = 0.75,
-        hlg_rtg_prior_scale: float = 40.9,
+        beta_temperature: float = 1.0,
+        gate_amp: float = 0.5,
         use_lr_scheduler: bool = True,
         lr_warmup_steps: int = 50_000,  # Number of warmup steps
         lr_constant_steps: int = 300_000,  # Number of constant steps
         lr_min: float = 1e-8,  # Minimum learning rate
         loss_coeff_action: float = 1.0,
-        loss_coeff_return: float = 10.0,
-        loss_coeff_exploration: float = 0.01,
-        alpha_r: float = 10.0,  # Alpha parameter for exploration weighting
-        bc_alpha: float = 0.1,
+        loss_coeff_return: float = 200.0,  # ref: MSE * 200
+        loss_coeff_exploration: float = 100.0,  # ref: mean(1-wo) * 100
+        alpha_r: float = 1.0,  # ref stable variant uses 1.0
+        bc_alpha: float = 1.0,
         target_entropy: float = -0.5,
         actor_grad_clip_norm: float = 10.0,
         mean_l2_coeff: float = 0.00001,
         std_l2_coeff: float = 0.0001,
+        std_softplus_bias: float = 1.38,
         val_metric: str = "mean_score",
         alpha_init_value: float = 0.5,
-        state_spec_name: str = "auctionnet_17",
+        state_spec_name: str = "auctionnet_16",
+        reward_type: str = "sparse",  # "sparse" | "dense" — must match dataset build
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
 
         spec = get_state_spec(state_spec_name)
-        self.state_processor = StateProcessor(spec)
-        active_dim = state_dim if state_dim is not None else self.state_processor.active_dim
+        self.state_universe = StateUniverse(spec)
+        active_dim = state_dim if state_dim is not None else self.state_universe.active_dim
 
         self.model = GAVEDecisionTransformer(
             state_dim=active_dim,
@@ -244,16 +225,9 @@ class GAVEModel(L.LightningModule):
             intermediate_size=intermediate_size,
             num_layers=num_layers,
             num_heads=num_heads,
-            attention_dropout=attention_dropout,
-            residual_dropout=residual_dropout,
-            embedding_dropout=embedding_dropout,
             beta_temperature=beta_temperature,
             gate_amp=gate_amp,
-            hlg_rtg_num_atoms=hlg_rtg_num_atoms,
-            hlg_rtg_vmin=hlg_rtg_vmin,
-            hlg_rtg_vmax=hlg_rtg_vmax,
-            hlg_rtg_sigma_to_bin_width_ratio=hlg_rtg_sigma_to_bin_width_ratio,
-            hlg_rtg_prior_scale=hlg_rtg_prior_scale,
+            std_softplus_bias=std_softplus_bias,
         )
         self.model.apply(lambda m: init_trunc_normal(m, std=0.02))
 
@@ -320,7 +294,7 @@ class GAVEModel(L.LightningModule):
 
         # Unpack batch (align with OfflineDTDataModule as used by DT)
         states, actions, rewards, penalties, dones, rtgs, time_steps, mask = batch
-        states = self.state_processor.process_training(states).spec_features
+        states = self.state_universe.process_training(states)
         time_steps = time_steps.masked_fill(~mask.to(torch.bool), 0)  # mask out padding timesteps explicitly
 
         scaled_rtgs = rtgs / self.hparams.rtg_scale
@@ -431,53 +405,29 @@ class GAVEModel(L.LightningModule):
                 **log_args,
             )
 
-            # Heavy logs only periodically on rank 0
-            if (
-                self.trainer.is_global_zero
-                and (self.global_step % self.trainer.log_every_n_steps == 0)
-                and (self.scalers is not None)
-            ):
+            if self._should_log_heavy():
                 batch_size, seq_len, action_dim = actions.shape
                 flat_mask = mask.detach().cpu().numpy().reshape(-1).astype(bool)
 
-                pred_actions = dist.deterministic_sample.detach().cpu().numpy().reshape(-1, action_dim)
-                target_actions = actions.detach().cpu().numpy().reshape(-1, action_dim)
-                explored_actions = explored_action.detach().cpu().numpy().reshape(-1, action_dim)
+                pred_actions = dist.deterministic_sample.detach().float().cpu().numpy().reshape(-1, action_dim)
+                target_actions = actions.detach().float().cpu().numpy().reshape(-1, action_dim)
 
-                pred_actions_raw = self.scalers["action_scaler"].inverse_transform(pred_actions)
-                target_actions_raw = self.scalers["action_scaler"].inverse_transform(target_actions)
-                explored_actions_raw = self.scalers["action_scaler"].inverse_transform(explored_actions)
-                explore_action_diff_raw = explored_actions_raw - target_actions_raw
-
-                pred_actions_raw = pred_actions_raw[flat_mask]
-                target_actions_raw = target_actions_raw[flat_mask]
-                explore_action_diff_raw = explore_action_diff_raw[flat_mask]
-
-                self.log_dict(
-                    regression_report(
-                        y_true=target_actions_raw,
-                        y_pred=pred_actions_raw,
-                        prefix="train/raw_action/",
-                    ),
-                    **log_args,
-                )
+                target_scaled = target_actions[flat_mask]
+                pred_scaled = pred_actions[flat_mask]
+                self.log_raw_action_stats(target_scaled, pred_scaled, log_args)
 
                 # Additional stats
-                rtg_values_flat = rtg_values.detach().cpu().numpy().reshape(-1)[flat_mask]
-                rtg_values_explored_flat = rtg_values_explored.detach().cpu().numpy().reshape(-1)[flat_mask]
-                target_rtgs_flat = target_rtgs.detach().cpu().numpy().reshape(-1)[flat_mask]
-                wo_flat = wo.detach().cpu().numpy().reshape(-1)[flat_mask]
-                beta_flat = beta_preds.detach().cpu().numpy().reshape(-1)[flat_mask]
-                mu_flat = action_mean.detach().cpu().numpy().reshape(-1, action_dim)[flat_mask]
-                std_flat = action_std.detach().cpu().numpy().reshape(-1, action_dim)[flat_mask]
+                rtg_values_flat = rtg_values.detach().float().cpu().numpy().reshape(-1)[flat_mask]
+                rtg_values_explored_flat = rtg_values_explored.detach().float().cpu().numpy().reshape(-1)[flat_mask]
+                target_rtgs_flat = target_rtgs.detach().float().cpu().numpy().reshape(-1)[flat_mask]
+                wo_flat = wo.detach().float().cpu().numpy().reshape(-1)[flat_mask]
+                beta_flat = beta_preds.detach().float().cpu().numpy().reshape(-1)[flat_mask]
+                mu_flat = action_mean.detach().float().cpu().numpy().reshape(-1, action_dim)[flat_mask]
+                std_flat = action_std.detach().float().cpu().numpy().reshape(-1, action_dim)[flat_mask]
                 rtg_gap_flat = (rtg_values_explored_flat - rtg_values_flat)
 
                 self.log_dict(
                     {
-                        "train/target_actions_raw/mean": float(target_actions_raw.mean()),
-                        "train/target_actions_raw/std": float(target_actions_raw.std()),
-                        "train/pred_actions_raw/mean": float(pred_actions_raw.mean()),
-                        "train/pred_actions_raw/std": float(pred_actions_raw.std()),
                         "train/target_rtgs/mean": float(target_rtgs_flat.mean()),
                         "train/target_rtgs/std": float(target_rtgs_flat.std()),
                         "train/rtg_values/mean": float(rtg_values_flat.mean()),
@@ -504,63 +454,10 @@ class GAVEModel(L.LightningModule):
         return None
 
     def on_validation_epoch_end(self) -> None:
-        # Evaluate like DT and broadcast metrics
-        mean_returns = 0.0
-        mean_score = 0.0
-        mean_budget_spent_ratio = 0.0
-
-        if self.trainer.is_global_zero:
-            agent_config = (
-                GAVEBiddingAgent,
-                "GAVE",
-                {
-                    "model": self,
-                    "state_dim": self.hparams.state_dim,
-                    "target_rtg": self.hparams.target_rtg,
-                },
-                {},
-            )
-            all_agent_configs = get_baseline_agent_configs(seed=DEFAULT_SEED)
-
-            with torch.inference_mode():
-                (
-                    df_campaign_reports, 
-                    df_agent_summaries, 
-                    auction_histories, 
-                    agents,
-                ) = self.trainer.datamodule.evaluator.evaluate(
-                    control_agent_configs=agent_config,
-                    all_agent_configs=all_agent_configs,
-                    budget_ratio=1.0,
-                    cpa_ratio=1.0,
-                )
-                df_val = (
-                    summarize_agent_scores(df_agent_summaries, use_best_advertiser=False)
-                    .filter(pl.col("agent_name") == "GAVE")
-                )
-                mean_returns = float(df_val.select("mean_returns").item())
-                mean_score = float(df_val.select("mean_score").item())
-                mean_budget_spent_ratio = float(df_val.select("mean_budget_spent_ratio").item())
-                mean_pacing_score = float(df_val.select("mean_pacing_score").item()) if "mean_pacing_score" in df_val.columns else 0.0
-
-        vals = torch.tensor(
-            [mean_returns, mean_score, mean_budget_spent_ratio, mean_pacing_score], dtype=torch.float32, device=self.device
-        )
-        if torch.distributed.is_available() and torch.distributed.is_initialized():
-            vals = self.trainer.strategy.broadcast(vals, src=0)
-        mean_returns, mean_score, mean_budget_spent_ratio, mean_pacing_score = [float(x) for x in vals.tolist()]
-
-        self.log_dict(
-            {
-                "val/mean_returns": mean_returns,
-                "val/mean_score": mean_score,
-                "val/mean_budget_spent_ratio": mean_budget_spent_ratio,
-                "val/mean_pacing_score": mean_pacing_score,
-            },
-            on_step=False,
-            on_epoch=True,
-            prog_bar=True,
-            logger=True,
+        self.log_validation_metrics(
+            GAVEBiddingAgent,
+            "GAVE",
+            {"model": self, "target_rtg": self.hparams.target_rtg},
         )
     
     @torch.inference_mode()
@@ -577,8 +474,7 @@ class GAVEModel(L.LightningModule):
         if self.training:
             raise RuntimeError("Cannot call predict in training mode. Use model.eval() before inference.")
 
-        processed = self.state_processor.process_inference(states, device=self.device)
-        states = processed.spec_features
+        states = self.state_universe.process_inference(states, device=self.device)
         mask_t = torch.as_tensor(mask, dtype=torch.bool, device=self.device)
         states = states * mask_t[..., None]
 
@@ -595,6 +491,7 @@ class GAVEModel(L.LightningModule):
 
         actions = torch.as_tensor(actions, dtype=torch.float32, device=self.device)
         rtgs = torch.as_tensor(rtgs, dtype=torch.float32, device=self.device)
+        rtgs = rtgs * mask_t  # explicitly zero out padding positions
         time_steps = torch.as_tensor(time_steps, dtype=torch.int64, device=self.device)
         mask = mask_t
         
@@ -622,20 +519,20 @@ class GAVEModel(L.LightningModule):
 
     def on_fit_start(self) -> None:
         self.scalers = self.trainer.datamodule.scalers
-        self.state_processor.attach_scaler(self.scalers["state_scaler"])
+        self.state_universe.attach_scaler(self.scalers["state_scaler"])
 
     def on_save_checkpoint(self, checkpoint: dict) -> None:
         if self.scalers is None:
             raise ValueError("Scalers missing: fit or assign scalers before training to enable checkpoint saving.")
         checkpoint["scalers"] = self.scalers
-        checkpoint["state_processor_meta"] = self.state_processor.get_metadata()
+        checkpoint["state_processor_meta"] = self.state_universe.get_metadata()
 
     def on_load_checkpoint(self, checkpoint: dict) -> None:
         self.scalers = checkpoint["scalers"]
         meta = checkpoint.get("state_processor_meta")
         if meta is not None:
-            self.state_processor = StateProcessor.from_metadata(meta)
-        self.state_processor.attach_scaler(self.scalers["state_scaler"])
+            self.state_universe = StateUniverse.from_metadata(meta)
+        self.state_universe.attach_scaler(self.scalers["state_scaler"])
     
 
 class GAVEBiddingAgent(BaseBiddingAgent):
@@ -649,7 +546,7 @@ class GAVEBiddingAgent(BaseBiddingAgent):
         model_dir: str | Path | None = None,
         checkpoint_file: str = "best.ckpt",
         model: GAVEModel | None = None,
-        target_rtg: float = 4.0,
+        target_rtg: float = 2.0,
     ) -> None:
         super().__init__(adv_indicies, budget, cpa, category, name)
 
@@ -673,7 +570,7 @@ class GAVEBiddingAgent(BaseBiddingAgent):
         """Reset sequence buffers for decision transformer inference (use DTInferenceBuffer)."""
         batch_size = self.num_advertisers
         seq_len = self.model.hparams.seq_len
-        state_dim = self.model.state_processor.state_dim
+        state_dim = self.model.state_universe.state_dim
         action_dim = self.model.hparams.action_dim
 
         self.buffer = DTInferenceBuffer(
@@ -705,17 +602,21 @@ class GAVEBiddingAgent(BaseBiddingAgent):
             remaining_budget=self.remaining_budget,
             auction_history=auction_history,
             pValues=pValues,
+            state_universe=self.model.state_universe,
             total_ticks=NUM_TICKS,
         )
 
-        # RTG update consistent with DT: apply CPA penalty to conversions
         if timeStepIndex > 0:
-            penalties, conversions_step = auction_history.compute_cpa_penalty_series(
+            reward_type = self.model.hparams.reward_type  # "sparse" or "dense"
+            penalties, reward_step = auction_history.compute_cpa_penalty_series(
                 adv_indices=self.adv_indicies,
                 penalty_power=2.0,
+                reward_type=reward_type,
             )
-            penalized_so_far = (penalties * conversions_step).sum(axis=0)
-            current_rtg = self.target_rtg - penalized_so_far / self.model.hparams.rtg_scale
+            # Score-to-go: target - S_{t-1}  where  S_{t-1} = P_{t-1} * R_{t-1}
+            running_penalty = penalties[-1]              # last step's running CPA penalty, shape (A,)
+            cum_reward = reward_step.sum(axis=0)         # cumulative reward so far, shape (A,)
+            current_rtg = self.target_rtg - (running_penalty * cum_reward) / self.model.hparams.rtg_scale
         else:
             current_rtg = np.full((self.num_advertisers,), self.target_rtg, dtype=np.float32)
 

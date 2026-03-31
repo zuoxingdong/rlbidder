@@ -5,14 +5,11 @@ from typing import Any
 
 import lightning as L
 import numpy as np
-import polars as pl
 import torch
 import torch.optim as optim
 
 from rlbidder.agents.base import BaseBiddingAgent
-from rlbidder.agents.get_baseline_agent_configs import get_baseline_agent_configs
-from rlbidder.constants import DEFAULT_SEED, NUM_TICKS
-from rlbidder.evaluation import summarize_agent_scores
+from rlbidder.agents.logging_mixin import TrainingLogMixin
 from rlbidder.models.distributions import BiasedSoftplusNormal
 from rlbidder.models.networks import (
     EnsembledQNetwork,
@@ -26,13 +23,13 @@ from rlbidder.models.optim import (
     clip_grad_norm_fast,
     fix_global_step_for_multi_optimizers,
 )
+from rlbidder.constants import NUM_TICKS
 from rlbidder.models.utils import extract_state_features, grad_total_norm
-from rlbidder.state_universe.processor import StateProcessor
+from rlbidder.state_universe.universe import StateUniverse
 from rlbidder.state_universe.specs import get_state_spec
-from rlbidder.utils import regression_report
 
 
-class IQLModel(L.LightningModule):
+class IQLModel(TrainingLogMixin, L.LightningModule):
     def __init__(
         self,
         state_dim: int | None = None,
@@ -42,7 +39,6 @@ class IQLModel(L.LightningModule):
         reward_scale: float = 1.0,
         reward_bias: float = 0.0,
         cpa_penalty_beta: float = 2.0,
-        pacing_penalty_beta: float = 0.0,
         actor_hidden_sizes: list[int] = [512, 512, 512],
         critic_hidden_sizes: list[int] = [512, 512, 512],
         value_hidden_sizes: list[int] = [512, 512, 512],
@@ -52,9 +48,7 @@ class IQLModel(L.LightningModule):
         hlg_q_vmax: float = 20.0,
         hlg_q_sigma_to_bin_width_ratio: float = 0.75,
         hlg_q_prior_scale: float = 40.9,
-        lr_actor: float = 3e-4,
-        lr_critic: float = 3e-4,
-        lr_value: float = 3e-4,
+        lr: float = 3e-4,
         use_actor_scheduler: bool = True,
         bc_alpha: float = 0.01,  # BC coefficient in DDPG+BC
         alpha_init_value: float = 0.1,  # Initial value for learnable alpha
@@ -62,29 +56,26 @@ class IQLModel(L.LightningModule):
         enable_q_normalization: bool = True,  # Enable Q value normalization
         mean_l2_coeff: float = 0.0001,  # Coefficient on E[mean^2] regularizer
         std_l2_coeff: float = 0.001,  # Coefficient on E[std^2] regularizer
+        std_softplus_bias: float = 1.38,
         expectile_tau: float = 0.8,
-        actor_grad_clip_norm: float = 1.0,
-        critic_grad_clip_norm: float = 1.0,
-        value_grad_clip_norm: float = 1.0,
+        grad_clip_norm: float = 1.0,
         val_metric: str = "mean_score",
-        state_spec_name: str = "auctionnet_17",
+        state_spec_name: str = "auctionnet_16",
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
 
         spec = get_state_spec(state_spec_name)
-        self.state_processor = StateProcessor(spec)
-        active_dim = state_dim if state_dim is not None else self.state_processor.active_dim
+        self.state_universe = StateUniverse(spec)
+        active_dim = state_dim if state_dim is not None else self.state_universe.active_dim
 
         # Initialize networks
         self.actor = StochasticActor(
             state_dim=active_dim,
             action_dim=action_dim,
             hidden_sizes=actor_hidden_sizes,
+            std_softplus_bias=std_softplus_bias,
             std_softplus_min=1e-2,
-            std_softplus_bias=0.1,
-            std_min=1e-2,
-            std_max=1.0,
         )
         self.actor.init_weights()
         
@@ -130,14 +121,14 @@ class IQLModel(L.LightningModule):
         # NOTE: Beta2=0.95, see https://github.com/facebookresearch/mae/issues/184#issuecomment-1861673795
         opt_actor = optim.AdamW(
             self.actor.parameters(),
-            lr=self.hparams.lr_actor,
+            lr=self.hparams.lr,
             betas=(0.9, 0.95),
             weight_decay=0.0,
             fused=True,  # Use fused AdamW for more efficient training
         )
         opt_alpha = optim.AdamW(
             self.alpha.parameters(),
-            lr=self.hparams.lr_actor,
+            lr=self.hparams.lr,
             betas=(0.9, 0.95),
             weight_decay=0.0,
             fused=True,
@@ -148,20 +139,20 @@ class IQLModel(L.LightningModule):
             optimizer=opt_actor,
             warmup_epochs=0,  # No warmup for actor
             max_epochs=self.trainer.max_steps,
-            warmup_start_lr=self.hparams.lr_actor,
+            warmup_start_lr=self.hparams.lr,
             eta_min=1e-4,  # HACK: seems too low min actor lr hurt performance
             last_epoch=-1,
         )
         opt_qf = optim.AdamW(
             self.qf.parameters(),
-            lr=self.hparams.lr_critic,
+            lr=self.hparams.lr,
             betas=(0.9, 0.95),
             weight_decay=0.0,
             fused=True,  # Use fused AdamW for more efficient training
         )
         opt_vf = optim.AdamW(
             self.vf.parameters(),
-            lr=self.hparams.lr_value,
+            lr=self.hparams.lr,
             betas=(0.9, 0.95),
             weight_decay=0.0,
             fused=True,  # Use fused AdamW for more efficient training
@@ -202,7 +193,7 @@ class IQLModel(L.LightningModule):
         self.manual_backward(value_loss)
         value_grad_norm = clip_grad_norm_fast(
             self.vf.parameters(),
-            max_norm=self.hparams.value_grad_clip_norm,
+            max_norm=self.hparams.grad_clip_norm,
             foreach=True,  # GPU efficient
         )
         opt_vf.step()
@@ -244,7 +235,7 @@ class IQLModel(L.LightningModule):
         self.manual_backward(critic_loss)
         critic_grad_norm = clip_grad_norm_fast(
             self.qf.parameters(),
-            max_norm=self.hparams.critic_grad_clip_norm,
+            max_norm=self.hparams.grad_clip_norm,
             foreach=True,  # GPU efficient
         )
         opt_qf.step()
@@ -313,7 +304,6 @@ class IQLModel(L.LightningModule):
         mean_l2_loss = self.hparams.mean_l2_coeff * (mean ** 2).mean()
         std_l2_loss = self.hparams.std_l2_coeff * (std ** 2).mean()
 
-        # Only actor and BC loss for actor optimizer (no alpha loss)
         actor_total_loss = actor_loss + bc_loss + mean_l2_loss + std_l2_loss
         
         # NOTE: In manual optimization, global_step increments after the step;
@@ -333,18 +323,16 @@ class IQLModel(L.LightningModule):
         # HACK: avoid incorrect gradient accumulation with multiple optimizers
         for opt in self.optimizers():
             opt.zero_grad(set_to_none=True)
-        
-        # Update actor parameters
-        self.manual_backward(actor_total_loss)
+
+        # Single backward: actor and alpha params are disjoint
+        # (alpha detached in actor_loss; entropy detached in alpha_loss)
+        self.manual_backward(actor_total_loss + alpha_loss)
         actor_grad_norm = clip_grad_norm_fast(
             self.actor.parameters(),
-            max_norm=self.hparams.actor_grad_clip_norm,
+            max_norm=self.hparams.grad_clip_norm,
             foreach=True,  # GPU efficient
         )
         opt_actor.step()
-        
-        # Update alpha parameters separately
-        self.manual_backward(alpha_loss)
         opt_alpha.step()
         
         if self.hparams.use_actor_scheduler:
@@ -379,8 +367,8 @@ class IQLModel(L.LightningModule):
         fix_global_step_for_multi_optimizers(self.trainer, opt_alpha, opt_qf, opt_vf)
 
         states, actions, rewards, next_states, dones, cpa_compliance_ratios, pacing_compliance_ratios, time_step_indices = batch
-        states = self.state_processor.process_training(states).spec_features
-        next_states = self.state_processor.process_training(next_states).spec_features
+        states = self.state_universe.process_training(states)
+        next_states = self.state_universe.process_training(next_states)
 
         # CPA-penalty reward shaping
         penalty = torch.where(
@@ -388,10 +376,6 @@ class IQLModel(L.LightningModule):
             (cpa_compliance_ratios.clip(0, 1) ** self.hparams.cpa_penalty_beta),
             1,
         )
-        # Pacing penalty (optional, off by default)
-        if self.hparams.pacing_penalty_beta > 0:
-            pacing_penalty = pacing_compliance_ratios.clip(0, 1) ** self.hparams.pacing_penalty_beta
-            penalty = penalty * pacing_penalty
         rewards = rewards * penalty
         # Scale rewards
         rewards = rewards * self.hparams.reward_scale + self.hparams.reward_bias
@@ -452,27 +436,19 @@ class IQLModel(L.LightningModule):
             **log_args,
         )
 
-        # heavy logs only every log_every_n_steps on rank 0 and when scalers are available
-        if (
-            self.logger is not None
-            and self.trainer.is_global_zero
-            and (self.global_step % self.trainer.log_every_n_steps == 0)
-            and (self.scalers is not None)
-        ):
+        if self._should_log_heavy():
             with torch.no_grad():
-                target_actions_raw = self.scalers["action_scaler"].inverse_transform(actions.detach().cpu().numpy())
-                pred_actions_raw = self.scalers["action_scaler"].inverse_transform(
-                    actor_extra_info["pi_actions"].detach().cpu().numpy()
+                self.log_raw_action_stats(
+                    actions.detach().float().cpu().numpy(),
+                    actor_extra_info["pi_actions"].detach().float().cpu().numpy(),
+                    log_args,
                 )
-                raw_action_diff = target_actions_raw - pred_actions_raw
-
-                # Aggregate heavy scalar logs
+                target_raw = self.scalers["action_scaler"].inverse_transform(actions.detach().float().cpu().numpy())
+                pred_raw = self.scalers["action_scaler"].inverse_transform(
+                    actor_extra_info["pi_actions"].detach().float().cpu().numpy()
+                )
                 log_dict = {
-                    "train/target_actions_raw/mean": float(target_actions_raw.mean()),
-                    "train/target_actions_raw/std": float(target_actions_raw.std()),
-                    "train/pred_actions_raw/mean": float(pred_actions_raw.mean()),
-                    "train/pred_actions_raw/std": float(pred_actions_raw.std()),
-                    "train/raw_action_diff/mean": float(raw_action_diff.mean()),
+                    "train/raw_action_diff/mean": float((target_raw - pred_raw).mean()),
                     "train/Vs/mean": float(value_extra_info["Vs"].mean()),
                     "train/Vs/std": float(value_extra_info["Vs"].std()),
                     "train/Advs/mean": float(value_extra_info["Advs"].mean()),
@@ -481,98 +457,29 @@ class IQLModel(L.LightningModule):
                     "train/Qs/std": float(critic_extra_info["Qs"].std()),
                     "train/td_targets/mean": float(critic_extra_info["td_targets"].mean()),
                     "train/td_targets/std": float(critic_extra_info["td_targets"].std()),
-                    # Fractions of TD targets that hit HL-Gauss support edges (diagnose clipping)
                     "train/td_edge_hi": float(
-                        (critic_extra_info["td_targets"] >= self.qf.hlg_loss.vmax)
-                        .float()
-                        .mean()
+                        (critic_extra_info["td_targets"] >= self.qf.hlg_loss.vmax).float().mean()
                     ),
                     "train/td_edge_lo": float(
-                        (critic_extra_info["td_targets"] <= self.qf.hlg_loss.vmin)
-                        .float()
-                        .mean()
+                        (critic_extra_info["td_targets"] <= self.qf.hlg_loss.vmin).float().mean()
                     ),
                     "train/pi_logprobs/mean": float(actor_extra_info["pi_logprobs"].mean()),
                     "train/bc_logprob/mean": float(actor_extra_info["bc_logprob"].mean()),
                 }
-                # Add optional metrics if they exist
                 for key in ["g_Q_norm", "g_E_norm", "alpha_ratio"]:
                     if key in actor_extra_info:
                         log_dict[f"train/{key}"] = float(actor_extra_info[key])
-                
                 self.log_dict(log_dict, **log_args)
 
-                # Regression report for raw action predictions
-                self.log_dict(
-                    regression_report(
-                        y_true=target_actions_raw,
-                        y_pred=pred_actions_raw,
-                        prefix="train/raw_action/",
-                    ),
-                    **log_args,
-                )
+        # No return for manual optimization
+        return None
 
     def validation_step(self, batch: Any, batch_idx: int) -> None:
         # No-op: ensure validation loop runs so on_validation_epoch_end is called
         return None
 
     def on_validation_epoch_end(self) -> None:
-        # Evaluate via OnlineCampaignEvaluator on rank 0 and broadcast results
-        mean_returns = 0.0
-        mean_score = 0.0
-        mean_budget_spent_ratio = 0.0
-
-        if self.trainer.is_global_zero:
-            agent_config = (
-                IQLBiddingAgent,
-                "IQL",
-                {"model": self},
-                {},
-            )
-            all_agent_configs = get_baseline_agent_configs(seed=DEFAULT_SEED)
-
-            with torch.inference_mode():
-                (
-                    df_campaign_reports,
-                    df_agent_summaries,
-                    auction_histories,
-                    agents,
-                ) = self.trainer.datamodule.evaluator.evaluate(
-                    control_agent_configs=agent_config,
-                    all_agent_configs=all_agent_configs,
-                    budget_ratio=1.0,
-                    cpa_ratio=1.0,
-                )
-                df_val = (
-                    summarize_agent_scores(df_agent_summaries, use_best_advertiser=False)
-                    .filter(pl.col("agent_name") == "IQL")
-                )
-                mean_returns = float(df_val.select("mean_returns").item())
-                mean_score = float(df_val.select("mean_score").item())
-                mean_budget_spent_ratio = float(df_val.select("mean_budget_spent_ratio").item())
-                mean_pacing_score = float(df_val.select("mean_pacing_score").item()) if "mean_pacing_score" in df_val.columns else 0.0
-
-        # Broadcast metrics from rank 0 to all ranks
-        vals = torch.tensor(
-            [mean_returns, mean_score, mean_budget_spent_ratio, mean_pacing_score], dtype=torch.float32, device=self.device
-        )
-        if torch.distributed.is_available() and torch.distributed.is_initialized():
-            vals = self.trainer.strategy.broadcast(vals, src=0)
-        mean_returns, mean_score, mean_budget_spent_ratio, mean_pacing_score = [float(x) for x in vals.tolist()]
-
-        # Log on all ranks (no further dist sync needed since values are identical)
-        self.log_dict(
-            {
-                "val/mean_returns": mean_returns,
-                "val/mean_score": mean_score,
-                "val/mean_budget_spent_ratio": mean_budget_spent_ratio,
-                "val/mean_pacing_score": mean_pacing_score,
-            },
-            on_step=False,
-            on_epoch=True,
-            prog_bar=True,
-            logger=True,
-        )
+        self.log_validation_metrics(IQLBiddingAgent, "IQL", {"model": self})
         
     @torch.inference_mode()
     def predict(self, state: np.ndarray) -> np.ndarray:
@@ -582,8 +489,8 @@ class IQLModel(L.LightningModule):
         if state.ndim != 2:
             raise ValueError(f"Expected state to be 2D, got {state.ndim}D.")
 
-        processed = self.state_processor.process_inference(state, device=self.device)
-        mean, std = self.actor(processed.spec_features)
+        features = self.state_universe.process_inference(state, device=self.device)
+        mean, std = self.actor(features)
         action = (
             BiasedSoftplusNormal(mean, std).deterministic_sample
             .detach().cpu().numpy()
@@ -593,20 +500,20 @@ class IQLModel(L.LightningModule):
 
     def on_fit_start(self) -> None:
         self.scalers = self.trainer.datamodule.scalers
-        self.state_processor.attach_scaler(self.scalers["state_scaler"])
+        self.state_universe.attach_scaler(self.scalers["state_scaler"])
 
     def on_save_checkpoint(self, checkpoint: dict) -> None:
         if self.scalers is None:
             raise ValueError("Scalers missing: fit or assign scalers before training to enable checkpoint saving.")
         checkpoint["scalers"] = self.scalers
-        checkpoint["state_processor_meta"] = self.state_processor.get_metadata()
+        checkpoint["state_processor_meta"] = self.state_universe.get_metadata()
 
     def on_load_checkpoint(self, checkpoint: dict) -> None:
         self.scalers = checkpoint["scalers"]
         meta = checkpoint.get("state_processor_meta")
         if meta is not None:
-            self.state_processor = StateProcessor.from_metadata(meta)
-        self.state_processor.attach_scaler(self.scalers["state_scaler"])
+            self.state_universe = StateUniverse.from_metadata(meta)
+        self.state_universe.attach_scaler(self.scalers["state_scaler"])
 
 
 class IQLBiddingAgent(BaseBiddingAgent):
@@ -667,6 +574,7 @@ class IQLBiddingAgent(BaseBiddingAgent):
             remaining_budget=self.remaining_budget,
             auction_history=auction_history,
             pValues=pValues,
+            state_universe=self.model.state_universe,
             total_ticks=NUM_TICKS,
         )
 
