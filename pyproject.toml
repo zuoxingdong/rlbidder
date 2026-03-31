@@ -30,6 +30,7 @@ dependencies = [
     "trackio>=0.19",
     "structlog>=24.4",
     "draccus>=0.8",
+    "diffusers>=0.36.0",
 ]
 keywords = [
     "reinforcement-learning",
@@ -85,13 +86,17 @@ eval = [
     "rliable>=1.1.0",
     "pandas>=2.2",
 ]
+tune = [
+    "optuna-integration>=4.7",
+    "botorch>=0.17",
+]
 test = [
     "pytest>=8.2",
     "pytest-cov>=5.0",
     "pytest-xdist>=3.6",
 ]
 all = [
-    "rlbidder[train,eval,dev,docs,test]",
+    "rlbidder[train,eval,dev,docs,test,tune]",
 ]
 
 [project.urls]
