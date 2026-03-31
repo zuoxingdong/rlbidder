@@ -10,6 +10,7 @@ from sklearn.preprocessing import RobustScaler
 
 from rlbidder.constants import (
     CAMPAIGN_KEYS,
+    PACING_COMPLIANCE_RATIO_COL,
     REWARD_DENSE_COL,
     REWARD_SPARSE_COL,
     STATE_COLS,
@@ -21,7 +22,7 @@ from rlbidder.data.preprocess import fit_and_scale_offline_rl_transitions
 from rlbidder.data.scalers import (
     ClipTransformer,
     Log1pTransformer,
-    LogTransformer,
+    LogitTransformer,
     OrderPreservingColumnTransformer,
     ReturnScaledRewardTransformer,
     SmoothClipTransformer,
@@ -43,9 +44,7 @@ _IDX_GROUPS = get_scaler_index_groups(DEFAULT_CONFIG)
 
 CONTEXT_INDICES: list[int] = _IDX_GROUPS["TIME_BUDGET_INDICES"]
 PROB_INDICES: list[int] = _IDX_GROUPS["PROB_POSITIVE_INDICES"]
-POSITIVE_INDICES: list[int] = sorted(
-    _IDX_GROUPS["POSITIVE_NON_PROB_INDICES"] + _IDX_GROUPS["CPA_COMPLIANCE_RATIO_INDEX"]
-)
+POSITIVE_INDICES: list[int] = _IDX_GROUPS["POSITIVE_NON_PROB_INDICES"]
 TREND_INDICES: list[int] = _IDX_GROUPS["TREND_SIGNED_INDICES"]
 
 
@@ -104,12 +103,8 @@ def main(cfg: Config = Config()) -> None:
     ])
 
     prob_pipeline = Pipeline([
-        ("clip01", ClipTransformer(min_value=0.0, max_value=1.0)),
-        ("log", LogTransformer(floor="auto", floor_quantile=0.03, min_floor=5e-9, eps=1.5e-9)),
-        ("robust", RobustScaler(
-            with_centering=True, with_scaling=True,
-            quantile_range=(10.0, 95.0), unit_variance=False,
-        )),
+        ("clip01", ClipTransformer(min_value=1e-6, max_value=1.0 - 1e-6)),
+        ("logit", LogitTransformer(eps=1e-6)),
         ("smooth_clip", SmoothClipTransformer(clip=10.0)),
     ])
 
@@ -120,12 +115,7 @@ def main(cfg: Config = Config()) -> None:
 
     trend_pipeline = Pipeline([
         ("symlog", SymlogTransformer(eps=1e-8)),
-        ("robust_no_center", RobustScaler(
-            with_centering=True,
-            with_scaling=False,
-            quantile_range=(13.0, 81.0),
-            unit_variance=False,
-        )),
+        ("robust", RobustScaler(with_centering=True, with_scaling=False)),
         ("smooth_clip", SmoothClipTransformer(clip=3.5)),
     ])
 
@@ -151,7 +141,7 @@ def main(cfg: Config = Config()) -> None:
         ("clip", ClipTransformer(min_value=0.1, max_value=None)),
         ("winsor", WinsorizerTransformer(quantile_range=(0.001, 0.999))),
         ("robust", RobustScaler(
-            with_centering=False,
+            with_centering=False,  # NOTE: NO centering to ensure non-negativity
             with_scaling=True,
             quantile_range=(25, 75),
             unit_variance=False,
@@ -211,16 +201,19 @@ def main(cfg: Config = Config()) -> None:
         save_dir=save_dir,
     )
 
-    validate_no_nulls_polars(
-        df_scaled,
-        columns=[
-            "state", "action", "next_state",
-            "reward_dense", "reward_sparse",
-            "reward_dense_scaled", "reward_sparse_scaled",
-            "done", "cpa_compliance_ratio",
-        ],
-        label="scaled_transitions",
-    )
+    scaled_actions = df_scaled["action"].to_numpy()
+    a_std = float(np.std(scaled_actions))
+    logger.info("Scaled action std=%.4f → recommended std_softplus_bias=%.4f", a_std, a_std)
+
+    validate_cols = [
+        "state", "action", "next_state",
+        "reward_dense", "reward_sparse",
+        "reward_dense_scaled", "reward_sparse_scaled",
+        "done", "cpa_compliance_ratio",
+    ]
+    if PACING_COMPLIANCE_RATIO_COL in df_scaled.columns:
+        validate_cols.append(PACING_COMPLIANCE_RATIO_COL)
+    validate_no_nulls_polars(df_scaled, columns=validate_cols, label="scaled_transitions")
 
     display_file_summary(save_dir, "*", max_display=5)
     logger.info("RL transition data scaling process finished.")

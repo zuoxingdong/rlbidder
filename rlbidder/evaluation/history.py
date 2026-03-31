@@ -55,6 +55,7 @@ class StepwiseAuctionHistory(object):
         self.sum_win_status = np.zeros((num_steps, num_advertisers))
         self.sum_costs = np.zeros((num_steps, num_advertisers))
         self.sum_conversions = np.zeros((num_steps, num_advertisers))
+        self.sum_pvalues = np.zeros((num_steps, num_advertisers))
         
         # Optional meta information
         self.agent_names = np.empty(num_advertisers, dtype=np.dtypes.StringDType)
@@ -215,6 +216,7 @@ class StepwiseAuctionHistory(object):
         self.sum_win_status[step_index] = np.sum(win_status, axis=0)
         self.sum_costs[step_index] = np.sum(costs, axis=0)
         self.sum_conversions[step_index] = np.sum(conversions, axis=0)
+        self.sum_pvalues[step_index] = np.sum(pValues * win_status, axis=0)
 
         # Increment steps added
         self.steps_added += 1
@@ -229,7 +231,7 @@ class StepwiseAuctionHistory(object):
         matching ``config.history_columns`` (excludes context features).
         For the default 27-dim config, ``history_dim=24``.
 
-        ``per_tick`` columns (``pvalue_per_tick``, ``volume_per_tick``) are
+        ``current`` columns (``pvalue_current``, ``volume_current``) are
         filled with the latest historical value.  The eval loop
         (``extract_state_features``) overrides them with current-tick data.
         """
@@ -253,7 +255,7 @@ class StepwiseAuctionHistory(object):
 
         raw_by_base: dict[str, np.ndarray] = {
             "bid": _pad(self.avg_bids[:T]),
-            "lwc": _pad(self.avg_leastWinningCosts[:T]),
+            "leastWinningCost": _pad(self.avg_leastWinningCosts[:T]),
             "pvalue": _pad(self.pValues[:T]),
             "conv_action": _pad(self.avg_conversions[:T]),
             "xi": _pad(self.avg_win_status[:T]),
@@ -313,23 +315,25 @@ class StepwiseAuctionHistory(object):
         self,
         adv_indices: np.ndarray | list[int] | slice,
         penalty_power: float = 2.0,
+        reward_type: str = "sparse",  # "sparse" | "dense"
     ) -> tuple[np.ndarray, np.ndarray]:
         """
-        Compute per-step CPA compliance penalties and per-step conversions for the specified advertisers.
+        Compute per-step CPA compliance penalties and per-step reward signal for the specified advertisers.
 
         Semantics:
-        - conversions_step = self.sum_conversions per step
         - eCPA(t) = costs_cum(t) / conversions_cum(t)
         - compliance_ratio(t) = agent_cpa / eCPA(t), defaulting to 1 where conversions_cum == 0
         - penalty(t) = clip(compliance_ratio(t), 0, 1) ** penalty_power
+        - reward_step = sum_conversions if reward_type="sparse", else sum_pvalues
 
         Args:
             adv_indices: Indices selecting advertisers (list/ndarray/slice).
             penalty_power: Exponent applied to the clipped compliance ratio.
+            reward_type: "sparse" uses sum_conversions; "dense" uses sum_pvalues.
 
         Returns:
             penalties: shape [T, A]
-            conversions_step: shape [T, A]
+            reward_step: shape [T, A]
 
         Raises:
             ValueError: If no steps have been added to the history.
@@ -350,7 +354,13 @@ class StepwiseAuctionHistory(object):
             )
 
         penalties = np.clip(cpa_compliance_ratios, 0.0, 1.0) ** penalty_power
-        return penalties, conversions_step
+
+        if reward_type == "sparse":
+            reward_step = conversions_step
+        else:  # "dense"
+            reward_step = self.sum_pvalues[:T, adv_indices]
+
+        return penalties, reward_step
 
     def __len__(self) -> int:
         """
