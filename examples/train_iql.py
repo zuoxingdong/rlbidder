@@ -1,5 +1,6 @@
 from pathlib import Path
 from dataclasses import dataclass, field
+from datetime import datetime
 import logging
 
 import draccus
@@ -20,9 +21,9 @@ PROJECT_ROOT = CURRENT_DIR.parent
 from rlbidder.agents.iql import IQLModel  # noqa: E402
 from rlbidder.constants import DEFAULT_SEED, DEFAULT_VAL_PERIODS
 from rlbidder.data.data_module import OfflineDataModule  # noqa: E402
-from rlbidder.utils import CustomValidationCallback, get_progress_bar_callback, configure_logging  # noqa: E402
+from rlbidder.utils import CustomValidationCallback, MultiObjectiveMonitorCallback, get_progress_bar_callback, configure_logging  # noqa: E402
 
-DEFAULT_STATE_SPEC = "auctionnet_17"
+DEFAULT_STATE_SPEC = "auctionnet_16"
 
 
 @dataclass
@@ -38,37 +39,33 @@ class DataConfig:
 class ModelConfig:
     state_spec_name: str = DEFAULT_STATE_SPEC
     action_dim: int = 1
-    gamma: float = 0.99
+    gamma: float = 0.98
     tau: float = 0.005
-    reward_scale: float = 1.0
-    reward_bias: float = 0.0
+    reward_scale: float = 14
+    reward_bias: float = 0.9
     cpa_penalty_beta: float = 2.0
-    pacing_penalty_beta: float = 0.0
-    actor_hidden_sizes: list[int] = field(default_factory=lambda: [512, 512, 512])
-    critic_hidden_sizes: list[int] = field(default_factory=lambda: [512, 512, 512])
-    value_hidden_sizes: list[int] = field(default_factory=lambda: [512, 512, 512])
-    num_q_models: int = 5
+    actor_hidden_sizes: list[int] = field(default_factory=lambda: [1024] * 5)
+    critic_hidden_sizes: list[int] = field(default_factory=lambda: [1024] * 5)
+    value_hidden_sizes: list[int] = field(default_factory=lambda: [1024] * 5)
+    num_q_models: int = 6
     # Critic HLG (Q-network)
     hlg_q_num_atoms: int = 101
-    hlg_q_vmin: float = 0.0
-    hlg_q_vmax: float = 20.0
-    hlg_q_sigma_to_bin_width_ratio: float = 0.75
-    hlg_q_prior_scale: float = 40.9
+    hlg_q_vmin: float = -7.0
+    hlg_q_vmax: float = 29.0
+    hlg_q_sigma_to_bin_width_ratio: float = 1.0
+    hlg_q_prior_scale: float = 0.2
     # Optimization
-    lr_actor: float = 3e-4
-    lr_critic: float = 3e-4
-    lr_value: float = 3e-4
+    lr: float = 2e-4
     use_actor_scheduler: bool = True
-    bc_alpha: float = 0.01  # BC coefficient in DDPG+BC
-    alpha_init_value: float = 0.1  # Initial value for learnable alpha
-    target_entropy: float = -0.5  # Target entropy for SAC-style entropy regularization
-    enable_q_normalization: bool = True  # Enable Q value normalization
-    mean_l2_coeff: float = 0.0001  # Coefficient on E[mean^2] regularizer
-    std_l2_coeff: float = 0.001   # Coefficient on E[std^2] regularizer
-    actor_grad_clip_norm: float = 1.0
-    critic_grad_clip_norm: float = 1.0
-    value_grad_clip_norm: float = 1.0
-    expectile_tau: float = 0.8
+    bc_alpha: float = 0.04
+    alpha_init_value: float = 1.0
+    target_entropy: float = -0.1
+    enable_q_normalization: bool = False
+    mean_l2_coeff: float = 1e-4
+    std_l2_coeff: float = 0.0
+    std_softplus_bias: float = 1.38
+    grad_clip_norm: float = 0.1
+    expectile_tau: float = 0.9
     val_metric: str = "mean_score"
 
 
@@ -93,7 +90,7 @@ class EarlyStoppingConfig:
 @dataclass
 class TrainConfig:
     seed: int = DEFAULT_SEED
-    max_steps: int = 500_000
+    max_steps: int = 300_000
     val_check_interval: int = 10_000  # run val every X steps
     initial_validation_steps: list[int] = field(default_factory=lambda: [100, 1_000, 5_000])  # Custom initial validation steps
     model_dir: str = str(CURRENT_DIR / "checkpoints" / "iql")
@@ -101,6 +98,8 @@ class TrainConfig:
     devices: list[int] | str | int = 1
     log_every_n_steps: int = 1_000
     enable_trackio_logger: bool = True
+    run_name: str = field(default_factory=lambda: f"iql_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
+    precision: str = "bf16-mixed"  # "32-true" | "bf16-mixed" | "16-mixed" — training dtype
 
 
 @dataclass
@@ -135,7 +134,6 @@ def main(
         reward_scale=cfg.model_cfg.reward_scale,
         reward_bias=cfg.model_cfg.reward_bias,
         cpa_penalty_beta=cfg.model_cfg.cpa_penalty_beta,
-        pacing_penalty_beta=cfg.model_cfg.pacing_penalty_beta,
         actor_hidden_sizes=cfg.model_cfg.actor_hidden_sizes,
         critic_hidden_sizes=cfg.model_cfg.critic_hidden_sizes,
         value_hidden_sizes=cfg.model_cfg.value_hidden_sizes,
@@ -145,9 +143,7 @@ def main(
         hlg_q_vmax=cfg.model_cfg.hlg_q_vmax,
         hlg_q_sigma_to_bin_width_ratio=cfg.model_cfg.hlg_q_sigma_to_bin_width_ratio,
         hlg_q_prior_scale=cfg.model_cfg.hlg_q_prior_scale,
-        lr_actor=cfg.model_cfg.lr_actor,
-        lr_critic=cfg.model_cfg.lr_critic,
-        lr_value=cfg.model_cfg.lr_value,
+        lr=cfg.model_cfg.lr,
         use_actor_scheduler=cfg.model_cfg.use_actor_scheduler,
         bc_alpha=cfg.model_cfg.bc_alpha,
         alpha_init_value=cfg.model_cfg.alpha_init_value,
@@ -155,10 +151,9 @@ def main(
         enable_q_normalization=cfg.model_cfg.enable_q_normalization,
         mean_l2_coeff=cfg.model_cfg.mean_l2_coeff,
         std_l2_coeff=cfg.model_cfg.std_l2_coeff,
+        std_softplus_bias=cfg.model_cfg.std_softplus_bias,
         expectile_tau=cfg.model_cfg.expectile_tau,
-        actor_grad_clip_norm=cfg.model_cfg.actor_grad_clip_norm,
-        critic_grad_clip_norm=cfg.model_cfg.critic_grad_clip_norm,
-        value_grad_clip_norm=cfg.model_cfg.value_grad_clip_norm,
+        grad_clip_norm=cfg.model_cfg.grad_clip_norm,
         val_metric=cfg.model_cfg.val_metric,
         state_spec_name=cfg.model_cfg.state_spec_name,
     )
@@ -192,16 +187,21 @@ def main(
 
     logger = False
     if cfg.train_cfg.enable_trackio_logger:
-        logger = TrackioLogger(project="rlbidder", experiment="iql")
+        logger = TrackioLogger(project="rlbidder", experiment=cfg.train_cfg.run_name)
 
     # Custom validation callback for initial steps
     custom_validation_callback = CustomValidationCallback(
         initial_validation_steps=cfg.train_cfg.initial_validation_steps,
         val_check_interval=cfg.train_cfg.val_check_interval,
     )
+    mo_callback = MultiObjectiveMonitorCallback(
+        obj0_key="val/mean_returns",
+        obj1_key="val/mean_score",
+    )
 
     trainer = L.Trainer(
         logger=logger,
+        precision=cfg.train_cfg.precision,
         accelerator=cfg.train_cfg.accelerator,
         devices=cfg.train_cfg.devices,
         max_steps=cfg.train_cfg.max_steps,
@@ -209,6 +209,7 @@ def main(
         num_sanity_val_steps=0,  # skip sanity check
         callbacks=[
             custom_validation_callback,
+            mo_callback,
             checkpoint_callback,
             checkpoint_epoch_cb,
             early_stopping_callback,

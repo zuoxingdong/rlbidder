@@ -1,5 +1,6 @@
 from pathlib import Path
 from dataclasses import dataclass, field
+from datetime import datetime
 import logging
 
 import draccus
@@ -19,10 +20,10 @@ CURRENT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = CURRENT_DIR.parent
 
 from rlbidder.constants import NUM_TICKS, DEFAULT_SEED, DEFAULT_VAL_PERIODS
-DEFAULT_STATE_SPEC = "auctionnet_17"
+DEFAULT_STATE_SPEC = "auctionnet_16"
 from rlbidder.agents.gas import GASModel  # noqa: E402
 from rlbidder.data.data_module import OfflineDTDataModule  # noqa: E402
-from rlbidder.utils import CustomValidationCallback, get_progress_bar_callback, configure_logging  # noqa: E402
+from rlbidder.utils import CustomValidationCallback, MultiObjectiveMonitorCallback, get_progress_bar_callback, configure_logging  # noqa: E402
 
 
 @dataclass
@@ -34,6 +35,7 @@ class DataConfig:
     seq_len: int = 20
     seed: int = DEFAULT_SEED
     evaluator_type: str = "offline"  # "offline" | "online" for validation
+    reward_type: str = "dense"  # "dense" | "sparse" — must match DT dataset build
 
 
 @dataclass
@@ -43,19 +45,16 @@ class ModelConfig:
     seq_len: int = 20
     episode_len: int = NUM_TICKS
     embedding_dim: int = 512
-    intermediate_size: int = 512
+    intermediate_size: int = 2048  # standard 4x embedding_dim FFN ratio
     num_layers: int = 6
     num_heads: int = 8
-    attention_dropout: float = 0.1
-    residual_dropout: float = 0.1
-    embedding_dropout: float = 0.1
     lr: float = 1e-4
-    weight_decay: float = 0.0
-    rtg_scale: float = 46
+    weight_decay: float = 0.01  # standard transformer weight decay on weight matrices
+    rtg_scale: float = 40.0  # score-to-go P90 (dense rewards); must match backbone DT rtg_scale (same dataset)
     target_rtg: float = 2.0
     use_lr_scheduler: bool = True
-    lr_warmup_steps: int = 50_000
-    lr_constant_steps: int = 300_000
+    lr_warmup_steps: int = 30_000
+    lr_constant_steps: int = 180_000
     lr_min: float = 1e-8
     val_metric: str = "mean_score"
     reward_scale: float = 1.0
@@ -97,7 +96,7 @@ class EarlyStoppingConfig:
 @dataclass
 class TrainConfig:
     seed: int = DEFAULT_SEED
-    max_steps: int = 500_000
+    max_steps: int = 300_000
     val_check_interval: int = 10_000  # run val every X steps
     initial_validation_steps: list[int] = field(default_factory=lambda: [100, 1_000, 5_000])  # Custom initial validation steps
     model_dir: str = str(CURRENT_DIR / "checkpoints" / "gas")
@@ -107,6 +106,8 @@ class TrainConfig:
     devices: list[int] | str | int = 1
     log_every_n_steps: int = 250
     enable_trackio_logger: bool = True
+    run_name: str = field(default_factory=lambda: f"gas_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
+    precision: str = "bf16-mixed"  # "32-true" | "bf16-mixed" | "16-mixed" — training dtype
 
 @dataclass
 class Config:
@@ -130,7 +131,7 @@ def main(
         seq_len=cfg.data.seq_len,
         seed=cfg.data.seed,
         batch_size=cfg.data.batch_size,
-        reward_type="dense",
+        reward_type=cfg.data.reward_type,
         val_periods=DEFAULT_VAL_PERIODS,
         evaluator_type=cfg.data.evaluator_type,
     )
@@ -143,9 +144,6 @@ def main(
         intermediate_size=cfg.model_cfg.intermediate_size,
         num_layers=cfg.model_cfg.num_layers,
         num_heads=cfg.model_cfg.num_heads,
-        attention_dropout=cfg.model_cfg.attention_dropout,
-        residual_dropout=cfg.model_cfg.residual_dropout,
-        embedding_dropout=cfg.model_cfg.embedding_dropout,
         lr=cfg.model_cfg.lr,
         weight_decay=cfg.model_cfg.weight_decay,
         rtg_scale=cfg.model_cfg.rtg_scale,
@@ -207,16 +205,21 @@ def main(
 
     logger = False
     if cfg.train_cfg.enable_trackio_logger:
-        logger = TrackioLogger(project="rlbidder", experiment="gas")
+        logger = TrackioLogger(project="rlbidder", experiment=cfg.train_cfg.run_name)
 
     # Custom validation callback for initial steps
     custom_validation_callback = CustomValidationCallback(
         initial_validation_steps=cfg.train_cfg.initial_validation_steps,
         val_check_interval=cfg.train_cfg.val_check_interval,
     )
+    mo_callback = MultiObjectiveMonitorCallback(
+        obj0_key="val/mean_returns",
+        obj1_key="val/mean_score",
+    )
 
     trainer = L.Trainer(
         logger=logger,
+        precision=cfg.train_cfg.precision,
         accelerator=cfg.train_cfg.accelerator,
         devices=cfg.train_cfg.devices,
         max_steps=cfg.train_cfg.max_steps,
@@ -225,6 +228,7 @@ def main(
         num_sanity_val_steps=0,  # skip sanity check
         callbacks=[
             custom_validation_callback,
+            mo_callback,
             checkpoint_callback,
             checkpoint_epoch_cb,
             early_stopping_callback,

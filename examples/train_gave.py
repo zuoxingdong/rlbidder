@@ -1,5 +1,6 @@
 from pathlib import Path
 from dataclasses import dataclass, field
+from datetime import datetime
 import logging
 
 import draccus
@@ -19,10 +20,10 @@ CURRENT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = CURRENT_DIR.parent
 
 from rlbidder.constants import NUM_TICKS, DEFAULT_SEED, DEFAULT_VAL_PERIODS
-DEFAULT_STATE_SPEC = "auctionnet_17"
+DEFAULT_STATE_SPEC = "auctionnet_16"
 from rlbidder.agents.gave import GAVEModel  # noqa: E402
 from rlbidder.data.data_module import OfflineDTDataModule  # noqa: E402
-from rlbidder.utils import CustomValidationCallback, get_progress_bar_callback, configure_logging  # noqa: E402
+from rlbidder.utils import CustomValidationCallback, MultiObjectiveMonitorCallback, get_progress_bar_callback, configure_logging  # noqa: E402
 
 
 @dataclass
@@ -34,6 +35,7 @@ class DataConfig:
     seq_len: int = 20
     seed: int = DEFAULT_SEED
     evaluator_type: str = "offline"  # "offline" | "online" for validation
+    reward_type: str = "dense"  # "dense" | "sparse" — must match DT dataset build
 
 
 @dataclass
@@ -43,44 +45,37 @@ class ModelConfig:
     seq_len: int = 20
     episode_len: int = NUM_TICKS
     embedding_dim: int = 512
-    intermediate_size: int = 512
+    intermediate_size: int = 2048  # standard 4x embedding_dim FFN ratio
     num_layers: int = 6
     num_heads: int = 8
-    attention_dropout: float = 0.1
-    residual_dropout: float = 0.1
-    embedding_dropout: float = 0.1
     lr: float = 1e-4
-    weight_decay: float = 0.0
-    rtg_scale: float = 46
+    weight_decay: float = 0.01  # standard transformer weight decay on weight matrices
+    rtg_scale: float = 40.0  # score-to-go P90 (dense rewards); must match backbone DT rtg_scale
     target_rtg: float = 2.0
-    # GAVE-specific parameters
-    expectile: float = 0.7
-    time_dim: int = 512
-    beta_temperature: float = 50.0
-    gate_amp: float = 0.01
-    # HLG hyperparameters
-    hlg_rtg_num_atoms: int = 101
-    hlg_rtg_vmin: float = 0.0
-    hlg_rtg_vmax: float = 20.0
-    hlg_rtg_sigma_to_bin_width_ratio: float = 0.75
-    hlg_rtg_prior_scale: float = 40.9
+    # GAVE-specific parameters (stable variant, no value function)
+    # Reference: sigmoid(x)+0.5 → range (0.5, 1.5), gate_amp=0.5 matches this
+    beta_temperature: float = 1.0
+    gate_amp: float = 0.5
     # LR scheduler
     use_lr_scheduler: bool = True
-    lr_warmup_steps: int = 50_000
-    lr_constant_steps: int = 300_000
+    lr_warmup_steps: int = 30_000
+    lr_constant_steps: int = 180_000
     lr_min: float = 1e-8
     # Loss/regularization and targets
+    # Coefficients aligned with reference stable variant:
+    # loss1 (action) = 1.0, loss2 (RTG) = MSE*200, loss3 (explore) = mean(1-wo)*100
     loss_coeff_action: float = 1.0
-    loss_coeff_return: float = 10.0
-    loss_coeff_exploration: float = 0.01
-    alpha_r: float = 10.0
-    bc_alpha: float = 0.1
+    loss_coeff_return: float = 200.0
+    loss_coeff_exploration: float = 100.0
+    alpha_r: float = 1.0
+    bc_alpha: float = 1.0
     target_entropy: float = -0.5
     actor_grad_clip_norm: float = 10.0
     # Regularization
-    mean_l2_coeff: float = 0.00001
-    std_l2_coeff: float = 0.0001
-    alpha_init_value: float = 0.5
+    mean_l2_coeff: float = 1e-5
+    std_l2_coeff: float = 0.0
+    std_softplus_bias: float = 1.38
+    alpha_init_value: float = 0.1
     val_metric: str = "mean_score"
 
 
@@ -104,7 +99,7 @@ class EarlyStoppingConfig:
 @dataclass
 class TrainConfig:
     seed: int = DEFAULT_SEED
-    max_steps: int = 500_000
+    max_steps: int = 300_000
     val_check_interval: int = 10_000  # run val every X steps
     initial_validation_steps: list[int] = field(default_factory=lambda: [100, 1_000, 5_000])  # Custom initial validation steps
     model_dir: str = str(CURRENT_DIR / "checkpoints" / "gave")
@@ -112,6 +107,8 @@ class TrainConfig:
     devices: list[int] | str | int = 1
     log_every_n_steps: int = 1000
     enable_trackio_logger: bool = True
+    run_name: str = field(default_factory=lambda: f"gave_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
+    precision: str = "bf16-mixed"  # "32-true" | "bf16-mixed" | "16-mixed" — training dtype
 
 @dataclass
 class Config:
@@ -135,7 +132,7 @@ def main(
         seq_len=cfg.data.seq_len,
         seed=cfg.data.seed,
         batch_size=cfg.data.batch_size,
-        reward_type="dense",
+        reward_type=cfg.data.reward_type,
         val_periods=DEFAULT_VAL_PERIODS,
         evaluator_type=cfg.data.evaluator_type,
     )
@@ -148,22 +145,12 @@ def main(
         intermediate_size=cfg.model_cfg.intermediate_size,
         num_layers=cfg.model_cfg.num_layers,
         num_heads=cfg.model_cfg.num_heads,
-        attention_dropout=cfg.model_cfg.attention_dropout,
-        residual_dropout=cfg.model_cfg.residual_dropout,
-        embedding_dropout=cfg.model_cfg.embedding_dropout,
         lr=cfg.model_cfg.lr,
         weight_decay=cfg.model_cfg.weight_decay,
         rtg_scale=cfg.model_cfg.rtg_scale,
         target_rtg=cfg.model_cfg.target_rtg,
-        expectile=cfg.model_cfg.expectile,
-        time_dim=cfg.model_cfg.time_dim,
         beta_temperature=cfg.model_cfg.beta_temperature,
         gate_amp=cfg.model_cfg.gate_amp,
-        hlg_rtg_num_atoms=cfg.model_cfg.hlg_rtg_num_atoms,
-        hlg_rtg_vmin=cfg.model_cfg.hlg_rtg_vmin,
-        hlg_rtg_vmax=cfg.model_cfg.hlg_rtg_vmax,
-        hlg_rtg_sigma_to_bin_width_ratio=cfg.model_cfg.hlg_rtg_sigma_to_bin_width_ratio,
-        hlg_rtg_prior_scale=cfg.model_cfg.hlg_rtg_prior_scale,
         use_lr_scheduler=cfg.model_cfg.use_lr_scheduler,
         lr_warmup_steps=cfg.model_cfg.lr_warmup_steps,
         lr_constant_steps=cfg.model_cfg.lr_constant_steps,
@@ -178,9 +165,11 @@ def main(
         # Regularization
         mean_l2_coeff=cfg.model_cfg.mean_l2_coeff,
         std_l2_coeff=cfg.model_cfg.std_l2_coeff,
+        std_softplus_bias=cfg.model_cfg.std_softplus_bias,
         val_metric=cfg.model_cfg.val_metric,
         alpha_init_value=cfg.model_cfg.alpha_init_value,
         state_spec_name=cfg.model_cfg.state_spec_name,
+        reward_type=cfg.data.reward_type,
     )
 
     checkpoint_callback = ModelCheckpoint(
@@ -211,16 +200,21 @@ def main(
 
     logger = False
     if cfg.train_cfg.enable_trackio_logger:
-        logger = TrackioLogger(project="rlbidder", experiment="gave")
+        logger = TrackioLogger(project="rlbidder", experiment=cfg.train_cfg.run_name)
 
     # Custom validation callback for initial steps
     custom_validation_callback = CustomValidationCallback(
         initial_validation_steps=cfg.train_cfg.initial_validation_steps,
         val_check_interval=cfg.train_cfg.val_check_interval,
     )
+    mo_callback = MultiObjectiveMonitorCallback(
+        obj0_key="val/mean_returns",
+        obj1_key="val/mean_score",
+    )
 
     trainer = L.Trainer(
         logger=logger,
+        precision=cfg.train_cfg.precision,
         accelerator=cfg.train_cfg.accelerator,
         devices=cfg.train_cfg.devices,
         max_steps=cfg.train_cfg.max_steps,
@@ -229,6 +223,7 @@ def main(
         num_sanity_val_steps=0,  # skip sanity check
         callbacks=[
             custom_validation_callback,
+            mo_callback,
             checkpoint_callback,
             checkpoint_epoch_cb,
             early_stopping_callback,

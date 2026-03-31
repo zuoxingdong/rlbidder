@@ -1,5 +1,6 @@
 from pathlib import Path
 from dataclasses import dataclass, field
+from datetime import datetime
 import logging
 
 import draccus
@@ -21,9 +22,9 @@ PROJECT_ROOT = CURRENT_DIR.parent
 from rlbidder.agents.bc import BCModel  # noqa: E402
 from rlbidder.constants import DEFAULT_SEED, DEFAULT_VAL_PERIODS
 from rlbidder.data.data_module import OfflineDataModule  # noqa: E402
-from rlbidder.utils import CustomValidationCallback, get_progress_bar_callback, configure_logging  # noqa: E402
+from rlbidder.utils import CustomValidationCallback, MultiObjectiveMonitorCallback, get_progress_bar_callback, configure_logging  # noqa: E402
 
-DEFAULT_STATE_SPEC = "auctionnet_17"
+DEFAULT_STATE_SPEC = "auctionnet_16"
 
 
 @dataclass
@@ -40,7 +41,6 @@ class ModelConfig:
     lr: float = 1e-4
     hidden_sizes: list[int] = field(default_factory=lambda: [512, 512, 512])
     val_metric: str = "mean_score"
-    pacing_penalty_beta: float = 0.0
 
 
 @dataclass
@@ -65,7 +65,7 @@ class EarlyStoppingConfig:
 @dataclass
 class TrainConfig:
     seed: int = DEFAULT_SEED
-    max_steps: int = 500_000
+    max_steps: int = 300_000
     val_check_interval: int = 10_000  # run val every X steps
     initial_validation_steps: list[int] = field(default_factory=lambda: [100, 1_000, 5_000])  # Custom initial validation steps
     model_dir: str = str(CURRENT_DIR / "checkpoints" / "bc")
@@ -73,6 +73,8 @@ class TrainConfig:
     devices: list[int] | str | int = 1
     log_every_n_steps: int = 1_000
     enable_trackio_logger: bool = True
+    run_name: str = field(default_factory=lambda: f"bc_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
+    precision: str = "bf16-mixed"  # "32-true" | "bf16-mixed" | "16-mixed" — training dtype
 
 
 @dataclass
@@ -104,7 +106,6 @@ def main(
         hidden_sizes=cfg.model_cfg.hidden_sizes,
         val_metric=cfg.model_cfg.val_metric,
         state_spec_name=cfg.model_cfg.state_spec_name,
-        pacing_penalty_beta=cfg.model_cfg.pacing_penalty_beta,
     )
 
     checkpoint_callback = ModelCheckpoint(
@@ -135,16 +136,21 @@ def main(
 
     logger = False
     if cfg.train_cfg.enable_trackio_logger:
-        logger = TrackioLogger(project="rlbidder", experiment="bc")
+        logger = TrackioLogger(project="rlbidder", experiment=cfg.train_cfg.run_name)
 
     # Custom validation callback for initial steps
     custom_validation_callback = CustomValidationCallback(
         initial_validation_steps=cfg.train_cfg.initial_validation_steps,
         val_check_interval=cfg.train_cfg.val_check_interval,
     )
+    mo_callback = MultiObjectiveMonitorCallback(
+        obj0_key="val/mean_returns",
+        obj1_key="val/mean_score",
+    )
 
     trainer = L.Trainer(
         logger=logger,
+        precision=cfg.train_cfg.precision,
         accelerator=cfg.train_cfg.accelerator,
         devices=cfg.train_cfg.devices,
         max_steps=cfg.train_cfg.max_steps,
@@ -153,6 +159,7 @@ def main(
         num_sanity_val_steps=0,  # skip sanity check
         callbacks=[
             custom_validation_callback,
+            mo_callback,
             checkpoint_callback,
             checkpoint_epoch_cb,
             early_stopping_callback,
