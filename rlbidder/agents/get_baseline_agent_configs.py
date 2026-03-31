@@ -2,10 +2,6 @@ import numpy as np
 import polars as pl
 
 from rlbidder.agents.budget_pacer import BudgetPacerBiddingAgent
-from rlbidder.agents.fixed_cpa import FixedCPABiddingAgent
-from rlbidder.agents.pid import PIDBudgetPacerBiddingAgent, PIDCPABiddingAgent
-from rlbidder.agents.stochastic_cpa import StochasticCPABiddingAgent
-from rlbidder.agents.value_scaled_cpa import ValueScaledCPABiddingAgent
 
 # Predefined budgets and CPA constraints that mirror the rotation used during benchmarking.
 # 48 advertisers total (6 categories × 8 agents each),
@@ -71,68 +67,93 @@ def create_shuffled_agent_indices(lf: pl.LazyFrame, seed: int = 42) -> np.ndarra
 
 BASELINE_AGENT_CATALOG: list[tuple[type, str, dict, dict, dict]] = [
     (
-        FixedCPABiddingAgent,
-        "FixedCPA",
+        BudgetPacerBiddingAgent,
+        "BudgetPacer-Moderate",
         {
-            "summary": "Bid using a constant CPA target; deterministic baseline",
-            "ideal_for": "Simple baseline",
+            "summary": "Balanced thresholds, moderate adjustments",
+            "ideal_for": "Neutral budget pacing baseline",
         },
-        {},
-        {},
-    ),
-    (
-        StochasticCPABiddingAgent,
-        "StochasticCPA",
         {
-            "summary": "Samples CPA multipliers around target to encourage exploration",
-            "ideal_for": "Simple baseline",
+            "low_spend_threshold": 0.70,
+            "high_spend_threshold": 1.10,
+            "increase_factor": 1.20,
+            "decrease_factor": 0.70,
         },
-        {"seed": 42, "cpa_std_ratio": 0.01},
-        {},
-    ),
-    (
-        ValueScaledCPABiddingAgent,
-        "ValueScaledCPA",
-        {
-            "summary": "Scales bids based on p-value ratios while keeping CPA on target",
-            "ideal_for": "Simple baseline",
-        },
-        {"clip_weights": (0.51, 1.23)},
         {},
     ),
     (
         BudgetPacerBiddingAgent,
-        "BudgetPacer",
+        "BudgetPacer-Aggressive",
         {
-            "summary": "Heuristic budget pacing with multiplicative adjustments",
-            "ideal_for": "Simple budget pacing",
+            "summary": "Reacts early to underspend, tolerates mild overspend",
+            "ideal_for": "Underspend-sensitive pacing",
         },
         {
-            "low_spend_threshold": 0.66,
-            "high_spend_threshold": 1.45,
-            "increase_factor": 1.13,
-            "decrease_factor": 0.56,
+            "low_spend_threshold": 0.90,
+            "high_spend_threshold": 1.50,
+            "increase_factor": 1.35,
+            "decrease_factor": 0.80,
         },
         {},
     ),
     (
-        PIDBudgetPacerBiddingAgent,
-        "PIDBudgetPacer",
+        BudgetPacerBiddingAgent,
+        "BudgetPacer-Conservative",
         {
-            "summary": "PID controller on spend trajectory",
-            "ideal_for": "Simple budget pacing",
+            "summary": "Only increases when deeply underspent, cuts quickly on overspend",
+            "ideal_for": "Overspend-sensitive pacing",
         },
-        {"pid_params": (0.01, 2.568e-06, 0.000128)},
+        {
+            "low_spend_threshold": 0.50,
+            "high_spend_threshold": 1.05,
+            "increase_factor": 1.10,
+            "decrease_factor": 0.55,
+        },
         {},
     ),
     (
-        PIDCPABiddingAgent,
-        "PIDCPA",
+        BudgetPacerBiddingAgent,
+        "BudgetPacer-TightControl",
         {
-            "summary": "PID controller on CPA violation",
-            "ideal_for": "Simple CPA control",
+            "summary": "Narrow deadband with small frequent adjustments",
+            "ideal_for": "Fine-grained pacing control",
         },
-        {"pid_params": (0.004, 8.556e-06, 0.00373)},
+        {
+            "low_spend_threshold": 0.80,
+            "high_spend_threshold": 1.10,
+            "increase_factor": 1.05,
+            "decrease_factor": 0.90,
+        },
+        {},
+    ),
+    (
+        BudgetPacerBiddingAgent,
+        "BudgetPacer-LooseControl",
+        {
+            "summary": "Wide deadband with large infrequent corrections",
+            "ideal_for": "Coarse-grained pacing control",
+        },
+        {
+            "low_spend_threshold": 0.40,
+            "high_spend_threshold": 1.60,
+            "increase_factor": 1.40,
+            "decrease_factor": 0.50,
+        },
+        {},
+    ),
+    (
+        BudgetPacerBiddingAgent,
+        "BudgetPacer-UnderspendFocused",
+        {
+            "summary": "Very sensitive to underspend, relaxed on overspend",
+            "ideal_for": "Budget utilization maximization",
+        },
+        {
+            "low_spend_threshold": 0.95,
+            "high_spend_threshold": 1.30,
+            "increase_factor": 1.25,
+            "decrease_factor": 0.65,
+        },
         {},
     ),
 ]
@@ -145,9 +166,6 @@ def get_baseline_agent_configs(seed: int = 42) -> list[tuple[type, str, dict, di
     keyword arguments passed to the constructor, and a campaign configuration
     dictionary containing budgets/CPAs/indices. The catalog uses deterministic
     budgets so evaluation comparisons remain reproducible.
-
-    Args:
-        seed: Random seed for the stochastic CPA agent; forwarded automatically.
 
     Example:
         >>> configs = get_baseline_agent_configs()
@@ -162,8 +180,6 @@ def get_baseline_agent_configs(seed: int = 42) -> list[tuple[type, str, dict, di
 
     for i, (agent_class, agent_name, meta, agent_kws, campaign_cfg) in enumerate(BASELINE_AGENT_CATALOG):
         merged_agent_kwargs = {**agent_kws}
-        if agent_class is StochasticCPABiddingAgent:
-            merged_agent_kwargs.setdefault("seed", seed)
 
         campaign_config = {
             **campaign_cfg,
