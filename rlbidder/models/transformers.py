@@ -22,7 +22,6 @@ class MultiheadAttentionSDPA(nn.Module):
     Args:
         embed_dim (int): The embedding dimension.
         num_heads (int): The number of attention heads.
-        dropout (float, optional): The dropout probability. Defaults to 0.0.
         bias (bool, optional): Whether to include bias in linear layers. Defaults to False.
 
     """
@@ -30,7 +29,6 @@ class MultiheadAttentionSDPA(nn.Module):
         self,
         embed_dim: int,
         num_heads: int,
-        dropout: float = 0.0,
         bias: bool = False,
     ):
         super().__init__()
@@ -43,7 +41,6 @@ class MultiheadAttentionSDPA(nn.Module):
 
         self.embed_dim = embed_dim
         self.num_heads = num_heads
-        self.dropout = dropout
         self.head_dim = embed_dim // num_heads
         
         if self.head_dim * self.num_heads != self.embed_dim:
@@ -83,7 +80,7 @@ class MultiheadAttentionSDPA(nn.Module):
         attn_output = F.scaled_dot_product_attention(
             q, k, v,
             attn_mask=None,
-            dropout_p=self.dropout if self.training else 0.0,
+            dropout_p=0.0,
             is_causal=True,
         )
 
@@ -167,7 +164,7 @@ class MultiheadAttentionSDPAWithRoPE(MultiheadAttentionSDPA):
         attn_output = F.scaled_dot_product_attention(
             q, k, v,
             attn_mask=None,
-            dropout_p=self.dropout if self.training else 0.0,
+            dropout_p=0.0,
             is_causal=True,
         )
 
@@ -214,26 +211,22 @@ class TransformerBlock(nn.Module):
         embedding_dim: int,
         intermediate_size: int,
         num_heads: int,
-        attention_dropout: float,
-        residual_dropout: float,
     ):
         super().__init__()
-        
+
         self.input_layernorm = nn.RMSNorm(embedding_dim)
 
         self.attention = MultiheadAttentionSDPAWithRoPE(
             embed_dim=embedding_dim,
             num_heads=num_heads,
-            dropout=attention_dropout,
             bias=False,
         )
         self.post_attention_layernorm = nn.RMSNorm(embedding_dim)
-        
+
         self.mlp = GatedMLP(
             hidden_size=embedding_dim,
             intermediate_size=intermediate_size,
         )
-        self.residual_dropout = nn.Dropout(residual_dropout)
 
     # [batch_size, seq_len, emb_dim] -> [batch_size, seq_len, emb_dim]
     def forward(
@@ -245,7 +238,7 @@ class TransformerBlock(nn.Module):
         x = self.attention(self.input_layernorm(x), freqs_cis=freqs_cis) + residual
 
         residual = x
-        x = self.residual_dropout(self.mlp(self.post_attention_layernorm(x))) + residual
+        x = self.mlp(self.post_attention_layernorm(x)) + residual
 
         return x
 
@@ -261,9 +254,6 @@ class DecisionTransformer(nn.Module):
         intermediate_size: int = 512,
         num_layers: int = 6,
         num_heads: int = 8,
-        attention_dropout: float = 0.1,
-        residual_dropout: float = 0.1,
-        embedding_dropout: float = 0.1,
     ):
         super().__init__()
 
@@ -279,19 +269,16 @@ class DecisionTransformer(nn.Module):
         self.state_time_fusion = nn.Sequential(
             nn.RMSNorm(2 * embedding_dim),
             nn.Linear(2 * embedding_dim, embedding_dim, bias=False),
-            nn.Dropout(embedding_dropout),
         )
         self.action_proj = nn.Linear(action_dim, embedding_dim)
         self.action_time_fusion = nn.Sequential(
             nn.RMSNorm(2 * embedding_dim),
             nn.Linear(2 * embedding_dim, embedding_dim, bias=False),
-            nn.Dropout(embedding_dropout),
         )
         self.return_proj = nn.Linear(1, embedding_dim)
         self.return_time_fusion = nn.Sequential(
             nn.RMSNorm(2 * embedding_dim),
             nn.Linear(2 * embedding_dim, embedding_dim, bias=False),
-            nn.Dropout(embedding_dropout),
         )
 
         self.blocks = nn.ModuleList(
@@ -301,8 +288,6 @@ class DecisionTransformer(nn.Module):
                     embedding_dim=embedding_dim,
                     intermediate_size=intermediate_size,
                     num_heads=num_heads,
-                    attention_dropout=attention_dropout,
-                    residual_dropout=residual_dropout,
                 )
                 for _ in range(num_layers)
             ]

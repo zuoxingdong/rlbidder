@@ -19,7 +19,9 @@ class LinearWarmupConstantCosineAnnealingLR(_LRScheduler):
     2. Constant learning rate at base_lr 
     3. Cosine annealing from base_lr to eta_min
 
-    This scheduler supports the DeepSeek-V3 style learning rate schedule with warmup, constant, and cosine phases.
+    This scheduler implements the WSD (Warmup-Stable-Decay) schedule from DeepSeek-V3 (arxiv 2412.19437).
+    Recommended ratio: ~10% warmup, ~60% constant (stable), ~30% cosine decay.
+    e.g. for 300k steps: warmup=30k, constant=180k, cosine=90k (implicit: max_epochs - warmup - constant).
 
     .. warning::
         It is recommended to call :func:`.step()` for :class:`LinearWarmupConstantCosineAnnealingLR`

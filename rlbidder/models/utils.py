@@ -3,8 +3,8 @@ import torch
 
 from rlbidder.constants import NUM_TICKS
 from rlbidder.evaluation.history import StepwiseAuctionHistory
-from rlbidder.state_universe.assembler import StateAssembler
 from rlbidder.state_universe.config import DEFAULT_CONFIG
+from rlbidder.state_universe.universe import StateUniverse
 
 
 def masked_mean(
@@ -28,9 +28,6 @@ def grad_total_norm(
     return torch.nn.utils.get_total_norm(grads, norm_type=p, foreach=True)
 
 
-_ASSEMBLER = StateAssembler(config=DEFAULT_CONFIG)
-
-
 def extract_state_features(
     adv_indices: np.ndarray,
     timeStepIndex: int,
@@ -38,9 +35,14 @@ def extract_state_features(
     remaining_budget: np.ndarray,
     auction_history: StepwiseAuctionHistory,
     pValues: np.ndarray,
+    *,
+    state_universe: StateUniverse,
     total_ticks: int = NUM_TICKS,
 ) -> np.ndarray:
     """Extract state features for bidding agents.
+
+    Uses the model's StateUniverse for assembly. Pass ``model.state_universe``
+    so a single StateUniverse instance handles both assembly and processing.
 
     Args:
         adv_indices: Indices of advertisers handled by this agent.
@@ -49,6 +51,7 @@ def extract_state_features(
         remaining_budget: Remaining budget for each advertiser.
         auction_history: Historical auction data.
         pValues: P-values matrix with shape ``(num_pv, num_advertisers)``.
+        state_universe: StateUniverse for assembly (typically ``model.state_universe``).
         total_ticks: Total number of time steps (default: 48).
 
     Returns:
@@ -76,13 +79,6 @@ def extract_state_features(
         out=np.zeros_like(remaining_budget, dtype=float),
         where=(budget > 0),
     )
-    ecpa = np.nan_to_num(auction_history.compute_realized_cpa(), nan=0.0, posinf=0.0, neginf=0.0)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        cpa_compliance_ratio = np.divide(
-            auction_history.agent_cpas, ecpa,
-            out=np.zeros_like(ecpa, dtype=float),
-            where=(ecpa > 0),
-        )[adv_indices]
 
     history_dim = DEFAULT_CONFIG.history_dimension
     history_features = auction_history.get_state_features()[adv_indices].copy()
@@ -93,15 +89,14 @@ def extract_state_features(
             f"{history_features.shape=}"
         )
 
-    # Override per_tick features with current-tick live values
-    pvalue_per_tick_idx = DEFAULT_CONFIG.history_column_index("pvalue_per_tick")
-    volume_per_tick_idx = DEFAULT_CONFIG.history_column_index("volume_per_tick")
-    history_features[:, pvalue_per_tick_idx] = pValues.mean(axis=0)
-    history_features[:, volume_per_tick_idx] = float(pValues.shape[0])
+    # Override current features with current-tick live values
+    pvalue_current_idx = DEFAULT_CONFIG.history_column_index("pvalue_current")
+    volume_current_idx = DEFAULT_CONFIG.history_column_index("volume_current")
+    history_features[:, pvalue_current_idx] = pValues.mean(axis=0)
+    history_features[:, volume_current_idx] = float(pValues.shape[0])
 
-    return _ASSEMBLER.assemble(
+    return state_universe.assemble(
         timeleft=timeleft,
         bgtleft=bgtleft,
-        cpa_compliance_ratio=cpa_compliance_ratio,
         history_features=history_features,
     )
