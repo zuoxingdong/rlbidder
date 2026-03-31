@@ -1,4 +1,5 @@
-from rlbidder.data.data_module import OfflineDataModule, OfflineDTDataModule
+from rlbidder.data.data_module import OfflineDataModule, OfflineDTDataModule, OfflineDDDataModule
+from rlbidder.data.dd_dataset import DDDataset
 from rlbidder.data.replay_buffer import OfflineReplayBuffer
 from rlbidder.data.traj_dataset import TrajDataset
 from rlbidder.data.preprocess import (
@@ -15,8 +16,6 @@ from rlbidder.data.preprocess import (
     recover_tick_features,
     create_training_data_from_recovered_ticks,
     fit_and_scale_offline_rl_transitions,
-    compute_rtgs,
-    compute_cpa_penalized_rtgs,
     build_dt_trajectory_dataset,
 )
 from rlbidder.data.io import display_file_summary
@@ -42,7 +41,9 @@ __all__ = [
     # data modules
     "OfflineDataModule",
     "OfflineDTDataModule",
+    "OfflineDDDataModule",
     # datasets/buffers
+    "DDDataset",
     "OfflineReplayBuffer",
     "TrajDataset",
     # preprocess
@@ -59,14 +60,13 @@ __all__ = [
     "recover_tick_features",
     "create_training_data_from_recovered_ticks",
     "fit_and_scale_offline_rl_transitions",
-    "compute_rtgs",
-    "compute_cpa_penalized_rtgs",
     "build_dt_trajectory_dataset",
     # scalers
     "BaseScaler",
     "TanhTransformer",
     "Log1pTransformer",
     "LogTransformer",
+    "LogitTransformer",
     "LogProbTransformer",
     "MedianDivTransformer",
     "AffineTransformer",
