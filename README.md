@@ -220,7 +220,7 @@ python examples/train_iql.py \
   --model_cfg.lr_critic 3e-4 \
   --model_cfg.num_q_models 5 \
   --model_cfg.bc_alpha 0.01 \
-  --train_cfg.enable_aim_logger=False
+  --train_cfg.enable_trackio_logger=False
 
 # Train DT (Decision Transformer) - sequence modeling for RL
 python examples/train_dt.py \
@@ -229,27 +229,21 @@ python examples/train_dt.py \
   --model_cfg.lr 1e-4 \
   --model_cfg.rtg_scale 98 \
   --model_cfg.target_rtg 2.0 \
-  --train_cfg.enable_aim_logger=False
+  --train_cfg.enable_trackio_logger=False
 ```
 
 **What you'll have:** Trained model checkpoints in `examples/checkpoints/` with scalers and hyperparameters.
 
 **💡 Configuration powered by draccus:** All training scripts use type-safe dataclass configs with automatic CLI generation. Override any nested config with dot-notation (e.g., `--model_cfg.lr 1e-4`) or pass config files directly.
 
-**💡 Track experiments with Aim:** All training scripts automatically log metrics, hyperparameters, and model artifacts to Aim (a local experiment tracker). 
-To use Aim, first initialize your project with:
+**💡 Track experiments with Trackio:** All training scripts automatically log metrics, hyperparameters, and model artifacts to Trackio (a local experiment tracker). 
+Launch the Trackio dashboard to visualize training progress:
 
 ```bash
-aim init
+trackio show
 ```
 
-Then launch the Aim UI to visualize training progress:
-
-```bash
-aim up --port 43800
-```
-
-Then open `http://localhost:43800` in your browser to explore training curves, compare runs, and analyze hyperparameter configurations.
+Then open the displayed URL in your browser to explore training curves, compare runs, and analyze hyperparameter configurations.
 
 #### Step 3: Evaluate in Simulated Auctions
 
@@ -268,6 +262,8 @@ python examples/evaluate_agents.py \
 ```
 
 **What you'll have:** Evaluation reports, campaign summaries, and auction histories in `examples/eval/` ready for visualization.
+
+**Batch evaluation:** To evaluate multiple agents in one run, use `examples/evaluate_all_agents.py` (edit the `AGENT_CLASSES` list in the script to select which agents to run).
 
 **Next steps:** Generate dashboards with `examples/performance_visualization.ipynb` or explore the evaluation results with Polars DataFrames.
 
