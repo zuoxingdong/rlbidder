@@ -1,6 +1,7 @@
 """specs.py — StateSpec definition and registry.
 
-StateSpec: named feature subset for model architectures.
+StateSpec: named feature subset for model architectures. Features use naming
+``{base}_{op}`` where op is one of current, level_all, level_last3, ema, trend.
 Registry: register_spec, get_state_spec, list_state_specs, etc.
 """
 
@@ -20,7 +21,11 @@ from rlbidder.state_universe.config import (
 
 @dataclass(frozen=True, slots=True)
 class StateSpec:
-    """State spec — a named subset of the full state universe columns."""
+    """State spec — a named subset of the full state universe columns.
+
+    Features are column names from config.all_columns (e.g. bid_level_all,
+    pvalue_current, volume_level_last3).
+    """
 
     name: str
     features: tuple[str, ...]
@@ -115,24 +120,23 @@ def resolve_state_spec(
 # Built-in AuctionNet specs
 # ============================================================================
 
-SPEC_AUCTIONNET_17 = register_spec(
+SPEC_AUCTIONNET_16 = register_spec(
     StateSpec(
-        name="auctionnet_17",
+        name="auctionnet_16",
         features=(
-            # Context (3)
+            # Context (2)
             "timeleft",                    # (T-1-t)/(T-1)
             "bgtleft",                     # remaining_budget / budget
-            "cpa_compliance_ratio",        # CPA_target / eCPA
             # bid (2): expanding mean, rolling-3 mean
             "bid_level_all",               # avg_bid_all
             "bid_level_last3",             # avg_bid_last_3
-            # lwc (2): expanding mean, rolling-3 mean
-            "lwc_level_all",               # avg_leastWinningCost_all
-            "lwc_level_last3",             # avg_leastWinningCost_last_3
+            # leastWinningCost (2): expanding mean, rolling-3 mean
+            "leastWinningCost_level_all",  # avg_leastWinningCost_all
+            "leastWinningCost_level_last3",  # avg_leastWinningCost_last_3
             # pvalue (3): expanding mean, rolling-3 mean, current-tick raw
             "pvalue_level_all",            # avg_pValue_all
             "pvalue_level_last3",          # avg_pValue_last_3
-            "pvalue_per_tick",             # pValue_mean (current tick)
+            "pvalue_current",              # pValue_mean (current tick)
             # conv_action (2): expanding mean, rolling-3 mean
             "conv_action_level_all",       # avg_conversionAction_all
             "conv_action_level_last3",     # avg_conversionAction_last_3
@@ -140,19 +144,19 @@ SPEC_AUCTIONNET_17 = register_spec(
             "xi_level_all",                # avg_xi_all
             "xi_level_last3",              # avg_xi_last_3
             # volume (3): current-tick count, rolling-3 sum, cumulative sum
-            "volume_per_tick",             # timeStepIndex_volume (current tick)
-            "volume_level_last3_sum",      # last_3_timeStepIndexs_volume
-            "volume_level_all_sum",        # historical_volume
+            "volume_current",              # timeStepIndex_volume (current tick)
+            "volume_level_last3",          # last_3_timeStepIndexs_volume (sum via aggregation)
+            "volume_level_all",            # historical_volume (sum via aggregation)
         ),
-        description="Default 17-dim AuctionNet state — exact match to original hardcoded layout.",
+        description="Default 16-dim AuctionNet state — 2 context + 14 history features.",
     )
 )
 
-SPEC_AUCTIONNET_27 = register_spec(
+SPEC_AUCTIONNET_26 = register_spec(
     StateSpec(
-        name="auctionnet_27",
+        name="auctionnet_26",
         features=DEFAULT_CONFIG.all_columns,
-        description="Full 27-dim AuctionNet state — classic 17 + EMA/trend for 5 bases.",
+        description="Full 26-dim AuctionNet state — classic 16 + EMA/trend for 5 bases.",
     )
 )
 
@@ -162,18 +166,17 @@ SPEC_AUCTIONNET_MINIMAL = register_spec(
         features=(
             "timeleft",
             "bgtleft",
-            "cpa_compliance_ratio",
             "bid_level_last3",
             "pvalue_level_last3",
-            "volume_per_tick",
+            "volume_current",
         ),
-        description="Minimal 6-dim regression baseline.",
+        description="Minimal 5-dim regression baseline.",
     )
 )
 
 __all__ = [
-    "SPEC_AUCTIONNET_17",
-    "SPEC_AUCTIONNET_27",
+    "SPEC_AUCTIONNET_16",
+    "SPEC_AUCTIONNET_26",
     "SPEC_AUCTIONNET_MINIMAL",
     "StateSpec",
     "get_state_spec",

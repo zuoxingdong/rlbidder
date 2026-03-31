@@ -1,18 +1,22 @@
 """builder.py — StateFeatureBuilder and Polars/NumPy orchestration via ops.
 
 Delegates to op module; ``add_state_universe_feature_columns`` and
-``compute_state_features_numpy`` are the two main entry points.
+``compute_state_features_numpy`` are the two main entry points. Column order
+follows config.all_columns (canonical: context, then each base's ops).
 """
 
 from __future__ import annotations
+
+import logging
 
 import numpy as np
 from numpy.typing import NDArray
 import polars as pl
 
+logger = logging.getLogger(__name__)
+
 from rlbidder.state_universe.config import (
     DEFAULT_CONFIG,
-    NUM_TICKS,
     StateFeatureBuilderConfig,
     StateUniverseConfig,
 )
@@ -77,7 +81,9 @@ def add_state_universe_feature_columns(
 ) -> pl.LazyFrame:
     """Add all history feature columns (``{base}_{op}``) to the LazyFrame.
 
-    Iterates over each base's declared ops in topological order.
+    Iterates over each base's declared ops in topological order. Column order
+    matches config.history_columns (canonical). Ops: current, level_all,
+    level_last3, ema, trend.
     """
     su_cfg = config or DEFAULT_CONFIG
     if cfg is None:
@@ -116,12 +122,11 @@ def _split_feature_name(
     col: str,
     config: StateUniverseConfig,
 ) -> tuple[str, str]:
-    """Split ``{base}_{op}`` column name into (base, op)."""
-    for bf in config.base_features:
-        for op_name in bf.ops:
-            if col == f"{bf.name}_{op_name}":
-                return bf.name, op_name
-    raise ValueError(f"Cannot split feature name '{col}' into (base, op)")
+    """Split ``{base}_{op}`` column name into (base, op). O(1) via cached dict."""
+    result = config._col_to_base_op.get(col)
+    if result is None:
+        raise ValueError(f"Cannot split feature name '{col}' into (base, op)")
+    return result
 
 
 def compute_state_features_numpy(
@@ -140,7 +145,8 @@ def compute_state_features_numpy(
         config: State universe config. Uses DEFAULT_CONFIG if None.
 
     Returns:
-        History features of shape ``(A, history_dim)``. Context features NOT included.
+        History features of shape ``(A, history_dim)`` in canonical order
+        (config.history_columns). Context features NOT included.
     """
     su_cfg = config or DEFAULT_CONFIG
     T, A = next(iter(raw_by_base.values())).shape
@@ -157,6 +163,11 @@ def compute_state_features_numpy(
 
     for base_name in su_cfg.base_names():
         if base_name not in raw_by_base:
+            logger.warning(
+                "compute_state_features_numpy: base '%s' not in raw_by_base — "
+                "its features will be zero-filled",
+                base_name,
+            )
             continue
         base_def = base_by_name[base_name]
         raw = raw_by_base[base_name].astype(float, copy=True)
@@ -165,7 +176,7 @@ def compute_state_features_numpy(
             tick_index=tick_index,
             T=T,
             A=A,
-            scale=base_def.scale,
+            scale=base_def.log1p_scale,
         )
 
         intermediates: dict[str, NDArray[np.floating]] = {}
@@ -194,23 +205,6 @@ def compute_state_features_numpy(
     f32_max = np.finfo(np.float32).max
     out = np.clip(out, -f32_max, f32_max)
     return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-
-
-# ============================================================================
-# add_time_budget_columns
-# ============================================================================
-
-
-def add_time_budget_columns(
-    lf: pl.LazyFrame,
-    *,
-    order_col: str = "timeStepIndex",
-    total_ticks: int = NUM_TICKS,
-    group_cols: tuple[str, ...] = (),
-) -> pl.LazyFrame:
-    """Add ``timeleft`` and ``bgtleft`` columns."""
-    timeleft_expr = ((total_ticks - 1 - pl.col(order_col)) / (total_ticks - 1)).alias("timeleft")
-    return lf.with_columns(timeleft_expr)
 
 
 # ============================================================================
@@ -277,7 +271,6 @@ __all__ = [
     "StateFeatureBuilder",
     "add_state_universe_feature_columns",
     "add_state_vector_column",
-    "add_time_budget_columns",
     "compute_state_features_numpy",
     "required_ops_for_features",
 ]

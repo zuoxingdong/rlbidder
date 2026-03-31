@@ -1,7 +1,8 @@
 """op.py — All Op classes with dual Polars and NumPy backends.
 
-Ops: level_all, level_last3, level_all_sum, level_last3_sum, per_tick, ema, trend.
+Ops: level_all, level_last3, current, ema, trend.
 
+level_all and level_last3 choose mean vs sum from Feature.aggregation.
 Each op is self-contained, declares dependencies, and provides
 ``apply_polars`` (one ``pl.Expr`` per feature) and ``apply_numpy`` (full T,A array).
 """
@@ -15,9 +16,7 @@ from typing import TYPE_CHECKING, Protocol
 import numpy as np
 import polars as pl
 
-if TYPE_CHECKING:
-    from rlbidder.state_universe.config import StateFeatureBuilderConfig
-    from rlbidder.state_universe.feature_registry import BaseFeatureDef
+from rlbidder.state_universe.config import Feature, StateFeatureBuilderConfig
 
 # ============================================================================
 # NumPy helpers
@@ -102,7 +101,7 @@ def _np_log1p_scaled(x: np.ndarray, scale: float) -> np.ndarray:
 
 
 def _pl_raw_expr(
-    feature: BaseFeatureDef,
+    feature: Feature,
     cfg: StateFeatureBuilderConfig,
 ) -> tuple[pl.Expr, list[str], str]:
     """Common Polars preamble: cast to f64, return (expr, groups, order_col)."""
@@ -144,13 +143,13 @@ class Op(Protocol):
 
     def apply_polars(
         self,
-        feature: BaseFeatureDef,
+        feature: Feature,
         cfg: StateFeatureBuilderConfig,
     ) -> pl.Expr: ...
 
     def apply_numpy(
         self,
-        feature: BaseFeatureDef,
+        feature: Feature,
         raw: np.ndarray,
         cfg: StateFeatureBuilderConfig,
         intermediates: dict[str, np.ndarray],
@@ -164,23 +163,30 @@ class Op(Protocol):
 
 
 class LevelAllOp:
-    """Expanding mean of all history, shifted by 1."""
+    """Expanding mean or cumulative sum of all history, shifted by 1.
+
+    Uses Feature.aggregation: "mean" → expanding mean, "sum" → cum_sum.
+    """
 
     name = "level_all"
     dependencies: tuple[str, ...] = ()
 
     def apply_polars(
         self,
-        feature: BaseFeatureDef,
+        feature: Feature,
         cfg: StateFeatureBuilderConfig,
     ) -> pl.Expr:
         x, g, t = _pl_raw_expr(feature, cfg)
-        level = (
-            x.cum_sum()
-            .truediv(pl.arange(1, pl.len() + 1))
-            .fill_nan(0.0)
-            .fill_null(0.0)
-        )
+        agg = feature.aggregation
+        if agg == "sum":
+            level = x.cum_sum().cast(pl.Float64).fill_nan(0.0).fill_null(0.0)
+        else:
+            level = (
+                x.cum_sum()
+                .truediv(pl.int_range(1, pl.len() + 1))
+                .fill_nan(0.0)
+                .fill_null(0.0)
+            )
         return (
             level
             .shift(1, fill_value=0.0)
@@ -190,12 +196,15 @@ class LevelAllOp:
 
     def apply_numpy(
         self,
-        feature: BaseFeatureDef,
+        feature: Feature,
         raw: np.ndarray,
         cfg: StateFeatureBuilderConfig,
         intermediates: dict[str, np.ndarray],
         ctx: NumpyOpContext,
     ) -> np.ndarray:
+        agg = feature.aggregation
+        if agg == "sum":
+            return _np_shift(np.cumsum(raw.astype(float), axis=0), 1, fill_value=0.0)
         return _np_shift(_np_expanding_mean(raw), 1, fill_value=0.0)
 
 
@@ -205,19 +214,27 @@ class LevelAllOp:
 
 
 class LevelLast3Op:
-    """Rolling mean of last 3 ticks, shifted by 1."""
+    """Rolling mean or sum of last 3 ticks, shifted by 1.
+
+    Uses Feature.aggregation: "mean" → rolling mean, "sum" → rolling sum.
+    """
 
     name = "level_last3"
     dependencies: tuple[str, ...] = ()
 
     def apply_polars(
         self,
-        feature: BaseFeatureDef,
+        feature: Feature,
         cfg: StateFeatureBuilderConfig,
     ) -> pl.Expr:
         x, g, t = _pl_raw_expr(feature, cfg)
+        agg = feature.aggregation
+        if agg == "sum":
+            level = x.rolling_sum(window_size=ROLLING_WINDOW, min_samples=1).cast(pl.Float64)
+        else:
+            level = x.rolling_mean(window_size=ROLLING_WINDOW, min_samples=1)
         return (
-            x.rolling_mean(window_size=ROLLING_WINDOW, min_samples=1)
+            level
             .shift(1, fill_value=0.0)
             .over(g, order_by=t)
             .alias(f"{feature.name}_level_last3")
@@ -225,109 +242,40 @@ class LevelLast3Op:
 
     def apply_numpy(
         self,
-        feature: BaseFeatureDef,
+        feature: Feature,
         raw: np.ndarray,
         cfg: StateFeatureBuilderConfig,
         intermediates: dict[str, np.ndarray],
         ctx: NumpyOpContext,
     ) -> np.ndarray:
+        agg = feature.aggregation
+        if agg == "sum":
+            return _np_shift(_np_rolling_sum(raw, ROLLING_WINDOW), 1, fill_value=0.0)
         return _np_shift(_np_rolling_mean(raw, ROLLING_WINDOW), 1, fill_value=0.0)
 
 
 # ============================================================================
-# LevelAllSumOp — cumulative sum, shift(1)
+# CurrentOp — current-tick raw value (NO shift)
 # ============================================================================
 
 
-class LevelAllSumOp:
-    """Cumulative sum of all history, shifted by 1."""
-
-    name = "level_all_sum"
-    dependencies: tuple[str, ...] = ()
-
-    def apply_polars(
-        self,
-        feature: BaseFeatureDef,
-        cfg: StateFeatureBuilderConfig,
-    ) -> pl.Expr:
-        x, g, t = _pl_raw_expr(feature, cfg)
-        return (
-            x.cum_sum()
-            .shift(1, fill_value=0.0)
-            .cast(pl.Float64)
-            .over(g, order_by=t)
-            .alias(f"{feature.name}_level_all_sum")
-        )
-
-    def apply_numpy(
-        self,
-        feature: BaseFeatureDef,
-        raw: np.ndarray,
-        cfg: StateFeatureBuilderConfig,
-        intermediates: dict[str, np.ndarray],
-        ctx: NumpyOpContext,
-    ) -> np.ndarray:
-        return _np_shift(np.cumsum(raw.astype(float), axis=0), 1, fill_value=0.0)
-
-
-# ============================================================================
-# LevelLast3SumOp — rolling sum (window=3), shift(1)
-# ============================================================================
-
-
-class LevelLast3SumOp:
-    """Rolling sum of last 3 ticks, shifted by 1."""
-
-    name = "level_last3_sum"
-    dependencies: tuple[str, ...] = ()
-
-    def apply_polars(
-        self,
-        feature: BaseFeatureDef,
-        cfg: StateFeatureBuilderConfig,
-    ) -> pl.Expr:
-        x, g, t = _pl_raw_expr(feature, cfg)
-        return (
-            x.rolling_sum(window_size=ROLLING_WINDOW, min_samples=1)
-            .shift(1, fill_value=0.0)
-            .cast(pl.Float64)
-            .over(g, order_by=t)
-            .alias(f"{feature.name}_level_last3_sum")
-        )
-
-    def apply_numpy(
-        self,
-        feature: BaseFeatureDef,
-        raw: np.ndarray,
-        cfg: StateFeatureBuilderConfig,
-        intermediates: dict[str, np.ndarray],
-        ctx: NumpyOpContext,
-    ) -> np.ndarray:
-        return _np_shift(_np_rolling_sum(raw, ROLLING_WINDOW), 1, fill_value=0.0)
-
-
-# ============================================================================
-# PerTickOp — current-tick raw value (NO shift)
-# ============================================================================
-
-
-class PerTickOp:
+class CurrentOp:
     """Current-tick raw value. No shift — this is a live observation."""
 
-    name = "per_tick"
+    name = "current"
     dependencies: tuple[str, ...] = ()
 
     def apply_polars(
         self,
-        feature: BaseFeatureDef,
+        feature: Feature,
         cfg: StateFeatureBuilderConfig,
     ) -> pl.Expr:
         x, _g, _t = _pl_raw_expr(feature, cfg)
-        return x.alias(f"{feature.name}_per_tick")
+        return x.alias(f"{feature.name}_current")
 
     def apply_numpy(
         self,
-        feature: BaseFeatureDef,
+        feature: Feature,
         raw: np.ndarray,
         cfg: StateFeatureBuilderConfig,
         intermediates: dict[str, np.ndarray],
@@ -349,7 +297,7 @@ class EmaOp:
 
     def apply_polars(
         self,
-        feature: BaseFeatureDef,
+        feature: Feature,
         cfg: StateFeatureBuilderConfig,
     ) -> pl.Expr:
         x, g, t = _pl_raw_expr(feature, cfg)
@@ -363,7 +311,7 @@ class EmaOp:
 
     def apply_numpy(
         self,
-        feature: BaseFeatureDef,
+        feature: Feature,
         raw: np.ndarray,
         cfg: StateFeatureBuilderConfig,
         intermediates: dict[str, np.ndarray],
@@ -385,12 +333,12 @@ class TrendOp:
 
     def apply_polars(
         self,
-        feature: BaseFeatureDef,
+        feature: Feature,
         cfg: StateFeatureBuilderConfig,
     ) -> pl.Expr:
         g = list(cfg.group_cols)
         t = cfg.order_col
-        scale = feature.scale
+        scale = feature.log1p_scale
         col_a = f"{feature.name}_ema"
         col_b = f"{feature.name}_level_all"
 
@@ -411,15 +359,16 @@ class TrendOp:
 
     def apply_numpy(
         self,
-        feature: BaseFeatureDef,
+        feature: Feature,
         raw: np.ndarray,
         cfg: StateFeatureBuilderConfig,
         intermediates: dict[str, np.ndarray],
         ctx: NumpyOpContext,
     ) -> np.ndarray:
+        scale = feature.log1p_scale
         trend = (
-            _np_log1p_scaled(intermediates["ema"], feature.scale)
-            - _np_log1p_scaled(intermediates["level_all"], feature.scale)
+            _np_log1p_scaled(intermediates["ema"], scale)
+            - _np_log1p_scaled(intermediates["level_all"], scale)
         )
         return np.nan_to_num(trend, nan=0.0, posinf=0.0, neginf=0.0) * ctx.has_hist
 
@@ -433,9 +382,7 @@ ALL_OPS: dict[str, Op] = {
     for op in (
         LevelAllOp(),
         LevelLast3Op(),
-        LevelAllSumOp(),
-        LevelLast3SumOp(),
-        PerTickOp(),
+        CurrentOp(),
         EmaOp(),
         TrendOp(),
     )
@@ -461,14 +408,13 @@ def get_op(name: str) -> Op | None:
 
 __all__ = [
     "ALL_OPS",
+    "CurrentOp",
     "EmaOp",
+    "Feature",
     "LevelAllOp",
-    "LevelAllSumOp",
     "LevelLast3Op",
-    "LevelLast3SumOp",
     "NumpyOpContext",
     "Op",
-    "PerTickOp",
     "ROLLING_WINDOW",
     "TrendOp",
     "get_op",

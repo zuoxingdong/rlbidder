@@ -1,11 +1,10 @@
 """state_universe package — Canonical state-universe definitions for AuctionNet."""
 
-from rlbidder.state_universe.feature_registry import (
-    AUCTIONNET_BASE_FEATURES,
-    BaseFeatureDef,
-    DEFAULT_BASE_FEATURES,
-)
 from rlbidder.state_universe.config import (
+    AUCTIONNET_BASE_FEATURES,
+    DEFAULT_BASE_FEATURES,
+    Feature,
+    ALWAYS_INCLUDE_FEATURES,
     CONTEXT_FEATURES,
     DEFAULT_CONFIG,
     EMA_ALPHA,
@@ -27,13 +26,12 @@ from rlbidder.state_universe.builder import (
     StateFeatureBuilder,
     add_state_universe_feature_columns,
     add_state_vector_column,
-    add_time_budget_columns,
     compute_state_features_numpy,
     required_ops_for_features,
 )
 from rlbidder.state_universe.specs import (
-    SPEC_AUCTIONNET_17,
-    SPEC_AUCTIONNET_27,
+    SPEC_AUCTIONNET_16,
+    SPEC_AUCTIONNET_26,
     SPEC_AUCTIONNET_MINIMAL,
     StateSpec,
     get_state_spec,
@@ -42,32 +40,30 @@ from rlbidder.state_universe.specs import (
     resolve_state_spec,
     state_spec_from_checkpoint,
 )
-from rlbidder.state_universe.assembler import StateAssembler
-from rlbidder.state_universe.processor import ProcessedState, StateProcessor
+from rlbidder.state_universe.universe import StateScaler, StateUniverse
 
 __all__ = [
+    "ALWAYS_INCLUDE_FEATURES",
     "AUCTIONNET_BASE_FEATURES",
-    "BaseFeatureDef",
     "CONTEXT_FEATURES",
     "DEFAULT_BASE_FEATURES",
     "DEFAULT_CONFIG",
+    "Feature",
     "EMA_ALPHA",
     "LOG_EPS",
     "NUM_TICKS",
-    "ProcessedState",
-    "SPEC_AUCTIONNET_17",
-    "SPEC_AUCTIONNET_27",
+    "SPEC_AUCTIONNET_16",
+    "SPEC_AUCTIONNET_26",
     "SPEC_AUCTIONNET_MINIMAL",
-    "StateAssembler",
     "StateFeatureBuilder",
     "StateFeatureBuilderConfig",
     "StateManifest",
-    "StateProcessor",
+    "StateScaler",
     "StateSpec",
+    "StateUniverse",
     "StateUniverseConfig",
     "add_state_universe_feature_columns",
     "add_state_vector_column",
-    "add_time_budget_columns",
     "compute_fingerprint",
     "compute_state_features_numpy",
     "get_base_feature_indices",
