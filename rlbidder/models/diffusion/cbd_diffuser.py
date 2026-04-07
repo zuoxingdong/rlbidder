@@ -55,13 +55,16 @@ class CBDConfig:
     action_dim: int = 1
     embedding_dim: int = 128
     dim_mults: tuple[int, ...] = (1, 2, 4)
+    condition_dropout: float = 0.25  # Returns conditioning dropout (training only)
     num_inference_steps: int = 10
+    fm_beta_alpha: float = 1.5  # Beta(alpha, 1) for FM timestep sampling
     idm_hidden_dim: int = 256
     idm_std_softplus_bias: float = 1.38
     aligner_lambda: float = 0.1
     target_entropy: float = -0.5
     alpha_init_value: float = 0.1
     idm_bc_alpha: float = 2.0  # NLL weight; increase to suppress entropy influence
+    w_idm: float = 0.1  # IDM loss weight; diffusion loss is kept at 1.0
 
 
 class CBDDiffuser(nn.Module):
@@ -85,6 +88,7 @@ class CBDDiffuser(nn.Module):
             transition_dim=config.state_dim,
             embedding_dim=config.embedding_dim,
             dim_mults=config.dim_mults,
+            condition_dropout=config.condition_dropout,
         )
 
         # Inverse dynamics model
@@ -98,6 +102,7 @@ class CBDDiffuser(nn.Module):
         # Flow Matching scheduler for training and inference
         self.fm_scheduler = FlowMatchingScheduler(
             num_inference_steps=config.num_inference_steps,
+            beta_alpha=config.fm_beta_alpha,
         )
 
         # Learnable entropy temperature for IDM (SAC-style, matching DT)
@@ -116,7 +121,7 @@ class CBDDiffuser(nn.Module):
         # HF UNet backbone (including out_resnet/out_proj which are ResidualTemporalBlock1D
         # + Conv1d) keeps PyTorch-default Kaiming uniform, consistent with all other
         # ResNet blocks inside the backbone.
-        for module in [self.unet.returns_mlp, self.unet.condition_proj, self.idm]:
+        for module in [self.unet.returns_mlp, self.idm]:
             module.apply(lambda m: init_trunc_normal(m, std=0.02))
 
     def set_aligner(self, return_model: nn.Module) -> None:
@@ -168,15 +173,10 @@ class CBDDiffuser(nn.Module):
         # never falls into padded zero-state positions
         traj_lens = mask.sum(dim=1).long()  # (B,) actual lengths
         max_tau = traj_lens.clamp(min=2)    # need at least 1 observed + 1 future
-        # Beta(1.0, 1.5): PDF ∝ (1-u)^0.5 — denser near u=0, biasing toward short
-        # observed horizons (small τ). This over-samples the hard early-campaign
-        # conditioning (τ=1 ≡ tick-0 at inference) which uniform sampling sees only
-        # 1/(max_tau-1) ≈ 2% of the time despite being the guaranteed inference start.
-        u = torch.distributions.Beta(
-            torch.tensor(1.0, device=device),
-            torch.tensor(1.5, device=device),
-        ).sample((B,))                                                               # (B,) in [0, 1)
-        observed_lens = (u * (max_tau - 1)).long() + 1                              # (B,) in [1, max_tau)
+        # Uniform τ ∈ [1, max_tau) per sample: matches inference distribution where
+        # each timestep is equally likely to be the current conditioning horizon.
+        u = torch.rand(B, device=device)
+        observed_lens = (u * (max_tau - 1)).long() + 1
 
         noise = torch.randn_like(states)
 
@@ -214,8 +214,7 @@ class CBDDiffuser(nn.Module):
         idm_alpha_loss = alpha * (idm_entropy.detach() - self.config.target_entropy)
         idm_total_loss = idm_actor_loss + idm_alpha_loss
 
-        # Combined loss (equal weighting as in original)
-        total_loss = 0.5 * (diffusion_loss + idm_total_loss)
+        total_loss = diffusion_loss + self.config.w_idm * idm_total_loss
 
         info = {
             "diffusion_loss": diffusion_loss.detach(),
@@ -321,16 +320,18 @@ class CBDDiffuser(nn.Module):
         with torch.no_grad():
             trajectory = self.generate(observed_states, returns)
 
-        # Aligner: gradient ascent on predicted return — maximize rather than match a target.
-        # The return model embeds CPA penalties, so maximizing it jointly improves conversions
-        # and CPA compliance without needing an explicit target value.
+        # Aligner: gradient descent toward target return (Eq. 14).
+        # Minimizes (pred_return - target)^2, so the gradient is self-damping:
+        # grad → 0 as pred_return → target, providing a natural convergence brake.
         # Operates on the final clean trajectory (not per-step), so the return model sees
         # in-distribution trajectories — no OOD issue.
         if self.aligner is not None:
             trajectory = trajectory.detach().requires_grad_(True)
             pred_return = self.aligner(trajectory)
-            grad = torch.autograd.grad(pred_return.sum(), trajectory)[0]
-            trajectory = (trajectory + self.config.aligner_lambda * grad).detach()
+            target = torch.full_like(pred_return, returns.mean().item())
+            loss = ((pred_return - target) ** 2).sum()
+            grad = torch.autograd.grad(loss, trajectory)[0]
+            trajectory = (trajectory - self.config.aligner_lambda * grad).detach()
             trajectory = self._apply_conditioning(trajectory, observed_states)
 
         # Current position in trajectory (0-indexed)

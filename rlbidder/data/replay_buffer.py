@@ -19,6 +19,7 @@ class OfflineReplayBuffer(Dataset):
         self.cpa_compliance_ratios = np.zeros((buffer_size), dtype=np.float32)
         self.pacing_compliance_ratios = np.zeros((buffer_size), dtype=np.float32)
         self.timeStepIndex = np.zeros((buffer_size), dtype=np.int32)
+        self.costs = np.zeros((buffer_size), dtype=np.float32)
 
     def push(
         self,
@@ -30,6 +31,7 @@ class OfflineReplayBuffer(Dataset):
         cpa_compliance_ratio: np.ndarray,
         pacing_compliance_ratio: np.ndarray | None = None,
         timeStepIndex: np.ndarray | None = None,
+        cost: np.ndarray | None = None,
     ) -> None:
         """
         Add a batch of transitions to the buffer.
@@ -48,6 +50,8 @@ class OfflineReplayBuffer(Dataset):
             self.pacing_compliance_ratios[idxs] = pacing_compliance_ratio
         if timeStepIndex is not None:
             self.timeStepIndex[idxs] = timeStepIndex
+        if cost is not None:
+            self.costs[idxs] = cost
 
         self.pos = (self.pos + batch_size) % self.buffer_size
         if not self.full and self.pos == 0:
@@ -58,7 +62,7 @@ class OfflineReplayBuffer(Dataset):
 
     def __getitem__(self, idx: int) -> tuple[
         np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray,
-        np.ndarray, np.ndarray, np.ndarray,
+        np.ndarray, np.ndarray, np.ndarray, np.ndarray,
     ]:
         return (
             self.states[idx],
@@ -69,4 +73,5 @@ class OfflineReplayBuffer(Dataset):
             self.cpa_compliance_ratios[idx],
             self.pacing_compliance_ratios[idx],
             self.timeStepIndex[idx],
+            self.costs[idx],
         )

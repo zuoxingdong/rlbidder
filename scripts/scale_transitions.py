@@ -11,8 +11,6 @@ from sklearn.preprocessing import RobustScaler
 from rlbidder.constants import (
     CAMPAIGN_KEYS,
     PACING_COMPLIANCE_RATIO_COL,
-    REWARD_DENSE_COL,
-    REWARD_SPARSE_COL,
     STATE_COLS,
     TIME_STEP_COL,
     TRAIN_FILE_PREFIX,
@@ -24,7 +22,7 @@ from rlbidder.data.scalers import (
     Log1pTransformer,
     LogitTransformer,
     OrderPreservingColumnTransformer,
-    ReturnScaledRewardTransformer,
+    QuantileReturnRewardTransformer,
     SmoothClipTransformer,
     SymlogTransformer,
     WinsorizerTransformer,
@@ -149,42 +147,12 @@ def main(cfg: Config = Config()) -> None:
     ])
 
     # ------------------------------------------------------------------
-    # Reward scalers — return-based scaling
+    # Reward scalers — fitted on episode-level returns inside
+    # fit_and_scale_offline_rl_transitions (not on per-step rewards)
     # ------------------------------------------------------------------
     logger.info("Setting up reward scalers.")
-
-    lf_return_stds = (
-        lf_train
-        .group_by(["deliveryPeriodIndex", "advertiserNumber"])
-        .agg(
-            pl.col(TIME_STEP_COL).n_unique().alias("n_samples"),
-            pl.col(REWARD_SPARSE_COL).sum().alias("return_sparse"),
-            pl.col(REWARD_DENSE_COL).sum().alias("return_dense"),
-        )
-        .select(
-            pl.col("return_sparse").std().alias("return_sparse_std"),
-            pl.col("return_dense").std().alias("return_dense_std"),
-        )
-        .collect()
-    )
-
-    return_dense_std = lf_return_stds.select("return_dense_std").item()
-    logger.info("return_dense_std: %s", return_dense_std)
-    reward_dense_scaler = ReturnScaledRewardTransformer(
-        return_std=return_dense_std,
-        reward_scale=1.0,
-        reward_bias=0.0,
-        eps=np.finfo(np.float32).eps,
-    )
-
-    return_sparse_std = lf_return_stds.select("return_sparse_std").item()
-    logger.info("return_sparse_std: %s", return_sparse_std)
-    reward_sparse_scaler = ReturnScaledRewardTransformer(
-        return_std=return_sparse_std,
-        reward_scale=1.0,
-        reward_bias=0.0,
-        eps=np.finfo(np.float32).eps,
-    )
+    reward_dense_scaler  = QuantileReturnRewardTransformer(quantile_level=0.99)
+    reward_sparse_scaler = QuantileReturnRewardTransformer(quantile_level=0.99)
 
     # ------------------------------------------------------------------
     # Fit and scale

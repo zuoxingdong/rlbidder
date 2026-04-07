@@ -39,6 +39,7 @@ class TrajDataset(Dataset):
         self.rewards = self.dataset["rewards"]
         self.dones = self.dataset["dones"]
         self.penalties = self.dataset["penalties"]
+        self.costs = self.dataset["costs"]
         self.rtgs = self._compute_score_rtgs()
         
         self.traj_lens = self.dataset["traj_lens"].astype(np.float32)
@@ -79,7 +80,7 @@ class TrajDataset(Dataset):
         states = self.states[traj_idx][start_idx : start_idx + self.seq_len]
         actions = self.actions[traj_idx][start_idx : start_idx + self.seq_len]
         rewards = self.rewards[traj_idx][start_idx : start_idx + self.seq_len]
-        penalties = self.penalties[traj_idx][start_idx : start_idx + self.seq_len]
+        costs = self.costs[traj_idx][start_idx : start_idx + self.seq_len]
         dones = self.dones[traj_idx][start_idx : start_idx + self.seq_len]
         rtgs = self.rtgs[traj_idx][start_idx : start_idx + self.seq_len + 1]  # +1 for target prediction
         time_steps = np.arange(start_idx, start_idx + self.seq_len)
@@ -95,18 +96,18 @@ class TrajDataset(Dataset):
         states = right_zero_pad(states, pad_to=self.seq_len)
         actions = right_zero_pad(actions[:, None], pad_to=self.seq_len)
         rewards = right_zero_pad(rewards[:, None], pad_to=self.seq_len).squeeze(1)
-        penalties = right_zero_pad(penalties[:, None], pad_to=self.seq_len).squeeze(1)
+        costs = right_zero_pad(costs[:, None], pad_to=self.seq_len).squeeze(1)
         dones = right_zero_pad(dones[:, None], pad_to=self.seq_len).squeeze(1)
         rtgs = right_zero_pad(rtgs[:, None], pad_to=self.seq_len + 1).squeeze(1)  # pad to seq_len + 1
 
         return (
-            states.astype(np.float32), 
-            actions.astype(np.float32), 
-            rewards.astype(np.float32), 
-            penalties.astype(np.float32),
+            states.astype(np.float32),
+            actions.astype(np.float32),
+            rewards.astype(np.float32),
+            costs.astype(np.float32),
             dones.astype(np.float32),
-            rtgs.astype(np.float32), 
-            time_steps.astype(int), 
+            rtgs.astype(np.float32),
+            time_steps.astype(int),
             mask.astype(bool)
         )
 

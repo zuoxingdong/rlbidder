@@ -734,11 +734,25 @@ def fit_and_scale_offline_rl_transitions(
     if not save_dir.exists():
         save_dir.mkdir(parents=True, exist_ok=True)
 
-    select_cols = campaign_keys + [time_step_col, "state", "action", "reward_dense", "reward_sparse", "next_state", "done", "cpa_compliance_ratio"]
+    select_cols = campaign_keys + [time_step_col, "state", "action", "reward_dense", "reward_sparse", "next_state", "done", "cpa_compliance_ratio", "cost"]
     schema = lf.collect_schema()
     if PACING_COMPLIANCE_RATIO_COL in schema.names():
         select_cols = select_cols + [PACING_COMPLIANCE_RATIO_COL]
     df = lf.select(select_cols).collect()
+
+    # Fit reward scalers on episode-level returns (must use episode aggregates,
+    # not per-step values — e.g. QuantileReturnRewardTransformer fits P99 of
+    # episode returns, which is ~9× larger than P99 of per-step rewards).
+    ep_returns = df.group_by(campaign_keys).agg([
+        pl.col("reward_dense").sum().alias("return_dense"),
+        pl.col("reward_sparse").sum().alias("return_sparse"),
+    ])
+    reward_dense_scaler.fit(ep_returns["return_dense"].to_numpy())
+    reward_sparse_scaler.fit(ep_returns["return_sparse"].to_numpy())
+    if hasattr(reward_dense_scaler, "return_quantile_"):
+        logger.info("reward_dense_scaler: return_quantile_=%.4f", reward_dense_scaler.return_quantile_)
+    if hasattr(reward_sparse_scaler, "return_quantile_"):
+        logger.info("reward_sparse_scaler: return_quantile_=%.4f", reward_sparse_scaler.return_quantile_)
 
     logger.debug("Fitting and transforming state...")
     scaled_state = state_scaler.fit_transform(df["state"].to_numpy())
@@ -755,14 +769,14 @@ def fit_and_scale_offline_rl_transitions(
     logger.debug("Action scaling done. Shape: %s", scaled_action.shape)
 
     logger.debug("Fitting and transforming reward_dense...")
-    scaled_reward_dense = reward_dense_scaler.fit_transform(
-        df[["reward_dense"]]  # Ensure reward_dense is 2D for scaler
+    scaled_reward_dense = reward_dense_scaler.transform(
+        df[["reward_dense"]]  # Scaler already fitted on episode returns in scale_transitions.py
     ).squeeze(1)
     logger.debug("Reward dense scaling done. Shape: %s", scaled_reward_dense.shape)
 
     logger.debug("Fitting and transforming reward_sparse...")
-    scaled_reward_sparse = reward_sparse_scaler.fit_transform(
-        df[["reward_sparse"]]  # Ensure reward_sparse is 2D for scaler
+    scaled_reward_sparse = reward_sparse_scaler.transform(
+        df[["reward_sparse"]]  # Scaler already fitted on episode returns in scale_transitions.py
     ).squeeze(1)
     logger.debug("Reward sparse scaling done. Shape: %s", scaled_reward_sparse.shape)
 
@@ -778,6 +792,7 @@ def fit_and_scale_offline_rl_transitions(
         "next_state": scaled_next_state,
         "done": df["done"],
         "cpa_compliance_ratio": df["cpa_compliance_ratio"],
+        "cost": df["cost"],
     }
     if PACING_COMPLIANCE_RATIO_COL in df.columns:
         out_dict[PACING_COMPLIANCE_RATIO_COL] = df[PACING_COMPLIANCE_RATIO_COL]
@@ -837,6 +852,10 @@ def build_dt_trajectory_dataset(
     else:
         penalty_expr = cpa_penalty_expr.alias("penalty")
 
+    lf = lf.with_columns(
+        (pl.col("cost") / pl.col("budget")).alias("costs_normalized")
+    )
+
     agg_exprs = [
         pl.col(STATE_ARRAY_COL),
         pl.col(ACTION_COL),
@@ -847,10 +866,11 @@ def build_dt_trajectory_dataset(
         pl.len().alias("traj_len"),
         penalty_expr,
         pl.col(CPA_COMPLIANCE_RATIO_COL),
+        pl.col("costs_normalized"),
     ]
-    select_cols = [STATE_ARRAY_COL, ACTION_COL, REWARD_SPARSE_COL, "reward", "reward_rtg", DONE_COL, "traj_len", "penalty", CPA_COMPLIANCE_RATIO_COL]
+    select_cols = [STATE_ARRAY_COL, ACTION_COL, REWARD_SPARSE_COL, "reward", "reward_rtg", DONE_COL, "traj_len", "penalty", CPA_COMPLIANCE_RATIO_COL, "costs_normalized"]
 
-    states, actions, rewards_sparse, rewards, rewards_rtg, dones, traj_lens, penalties, cpa_compliance_ratios = (
+    states, actions, rewards_sparse, rewards, rewards_rtg, dones, traj_lens, penalties, cpa_compliance_ratios, costs = (
         lf.sort(campaign_keys + [TIME_STEP_COL])
         .group_by(campaign_keys)
         .agg(agg_exprs)
@@ -939,5 +959,6 @@ def build_dt_trajectory_dataset(
         state_std=state_std,
         penalties=np.array(list(penalties), dtype=object),
         cpa_compliance_ratios=np.array(list(cpa_compliance_ratios), dtype=object),
+        costs=np.array(list(costs), dtype=object),
     )
     logger.info("Successfully saved trajectories to: %s", output_path)

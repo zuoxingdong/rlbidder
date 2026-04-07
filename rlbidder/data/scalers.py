@@ -616,6 +616,70 @@ class ReturnScaledRewardTransformer(BaseEstimator, TransformerMixin):
         return self.fit(X, y).transform(X)
 
 
+class QuantileReturnRewardTransformer(BaseEstimator, TransformerMixin):
+    """Normalize per-step rewards by a quantile of episode returns.
+
+    Drop-in replacement for ReturnScaledRewardTransformer that uses a high
+    quantile (e.g., P99) of episode returns as the denominator instead of
+    return_std.  This keeps the per-step reward/cost ratio mostly below 1,
+    giving a graded cpa_term signal rather than the near-binary one produced
+    when normalising by std (which is ~4–5× smaller than P99).
+
+    ``fit`` must be called with **episode-level returns** (1-D array, one value
+    per campaign/trajectory), NOT per-step rewards.  Per-step rewards would give
+    the wrong statistic (~9× smaller), breaking the calibration.
+
+    Usage in scale_transitions.py::
+
+        episode_returns = (
+            lf_train
+            .group_by(campaign_keys)
+            .agg(pl.col(REWARD_DENSE_COL).sum())
+            ["reward_dense"].to_numpy()
+        )
+        reward_dense_scaler = QuantileReturnRewardTransformer(quantile_level=0.99)
+        reward_dense_scaler.fit(episode_returns)
+
+    Parameters
+    ----------
+    quantile_level : float
+        Quantile of episode returns to use as the denominator (e.g., 0.99).
+    eps : float
+        Small constant added to the denominator to avoid division by zero.
+
+    Attributes
+    ----------
+    return_quantile_ : float
+        The computed quantile value, set during ``fit``.
+    """
+
+    def __init__(
+        self,
+        quantile_level: float = 0.99,
+        eps: float = float(np.finfo(np.float32).eps),
+    ) -> None:
+        self.quantile_level = quantile_level
+        self.eps = eps
+
+    def fit(self, X: np.ndarray, y: Any | None = None) -> Self:
+        # X must be episode-level returns (1-D), not per-step rewards
+        returns = np.asarray(X).ravel()
+        self.return_quantile_ = float(np.quantile(returns, self.quantile_level))
+        self.is_fitted_ = True
+        return self
+
+    def transform(self, X: np.ndarray) -> np.ndarray:
+        check_is_fitted(self, "return_quantile_")
+        return np.asarray(X) / (self.return_quantile_ + self.eps)
+
+    def inverse_transform(self, X: np.ndarray) -> np.ndarray:
+        check_is_fitted(self, "return_quantile_")
+        return np.asarray(X) * (self.return_quantile_ + self.eps)
+
+    def fit_transform(self, X: np.ndarray, y: Any | None = None) -> np.ndarray:
+        return self.fit(X, y).transform(X)
+
+
 class OrderPreservingColumnTransformer(BaseEstimator, TransformerMixin):
     """Wraps sklearn ColumnTransformer to preserve original column order.
 

@@ -7,8 +7,8 @@ Key features:
     - Uses HF Diffusers UNet1DModel with DownResnetBlock1D/UpResnetBlock1D/MidResTemporalBlock1D
       blocks, which route temb through ResidualTemporalBlock1D and actually inject it
     - use_timestep_embedding=True produces temb of shape (B, temb_channels) as expected
-    - Returns conditioning: concat [time_embed | returns_embed] -> project -> temb injected
-      additively at every ResidualTemporalBlock1D layer
+    - Returns conditioning: raw concat [time_embed | returns_embed] (256-dim) injected
+      at every ResidualTemporalBlock1D layer via per-block Linear(256, out_ch)
 """
 
 from __future__ import annotations
@@ -27,8 +27,9 @@ class ReturnsConditionedUNet1D(nn.Module):
     temb to the channel dimension and adds it to the hidden states, so conditioning
     actually reaches the weights.
 
-    The combined [time_embed | returns_embed] is projected to temb_channels
-    (= block_out_channels[0]) and passed as temb to each block.
+    The raw [time_embed | returns_embed] concat (2*embedding_dim) is passed as
+    temb to each block. Each block learns its own Linear(256, out_ch) projection,
+    matching the CBD author's per-block specialization design.
 
     Args:
         horizon: Sequence length (number of timesteps in trajectory).
@@ -43,8 +44,10 @@ class ReturnsConditionedUNet1D(nn.Module):
         transition_dim: int,
         embedding_dim: int = 128,
         dim_mults: tuple[int, ...] = (1, 2, 4),
+        condition_dropout: float = 0.0,
     ) -> None:
         super().__init__()
+        self.condition_dropout = condition_dropout
 
         self.transition_dim = transition_dim
         self.embedding_dim = embedding_dim
@@ -60,14 +63,6 @@ class ReturnsConditionedUNet1D(nn.Module):
             nn.Linear(embedding_dim, embedding_dim * 4),
             nn.Mish(),
             nn.Linear(embedding_dim * 4, embedding_dim),
-        )
-
-        # Project [time_embed | returns_embed] -> temb_channels
-        # time_embed from unet.time_mlp has shape (B, temb_channels)
-        # returns_embed has shape (B, embedding_dim = temb_channels)
-        self.condition_proj = nn.Sequential(
-            nn.Mish(),
-            nn.Linear(temb_channels + embedding_dim, temb_channels),
         )
 
         # DownResnetBlock1D / UpResnetBlock1D use ResidualTemporalBlock1D internally,
@@ -95,7 +90,18 @@ class ReturnsConditionedUNet1D(nn.Module):
             layers_per_block=2,
         )
 
-        # Conditioning-aware output stage (Option B):
+        # Match CBD author: pass raw cat([time_embed, returns_embed]) (256-dim)
+        # directly to every block. Each block learns its own Linear(256, out_ch),
+        # avoiding a shared condition_proj bottleneck (256→128).
+        # HF hardcodes temb_channels=block_out_channels[0]=128, so we monkey-patch
+        # each ResidualTemporalBlock1D.time_emb after construction.
+        cond_dim = temb_channels + embedding_dim  # 128 + 128 = 256
+        for module in self.unet.modules():
+            if isinstance(module, ResidualTemporalBlock1D):
+                out_ch = module.time_emb.out_features
+                module.time_emb = nn.Linear(cond_dim, out_ch)
+
+        # Conditioning-aware output stage:
         # ResidualTemporalBlock1D stays in block_out_channels[0]-channel space so
         # GroupNorm(8, 128) is always valid; temb is injected here too so
         # returns conditioning reaches the final output stage.
@@ -103,7 +109,7 @@ class ReturnsConditionedUNet1D(nn.Module):
         self.out_resnet = ResidualTemporalBlock1D(
             inp_channels=block_out_channels[0],
             out_channels=block_out_channels[0],
-            embed_dim=temb_channels,
+            embed_dim=cond_dim,
         )
         self.out_proj = nn.Conv1d(block_out_channels[0], transition_dim, kernel_size=1)
 
@@ -128,11 +134,17 @@ class ReturnsConditionedUNet1D(nn.Module):
         # (B, H, D) -> (B, D, H) for Conv1d
         x = x.permute(0, 2, 1)
 
-        # Timestep normalisation (match HF UNet1D expectations)
+        # FM timesteps must be a float32 tensor of shape (B,).
+        # Scalar paths (Python int/float) are intentionally unsupported: the inherited
+        # HF boilerplate used dtype=torch.long which silently truncates any float t to 0,
+        # mapping every timestep to the t=0 (clean-data) Fourier embedding.
+        if not torch.is_tensor(timestep):
+            raise TypeError(
+                f"timestep must be a float32 tensor of shape (B,), got {type(timestep)}. "
+                "Use torch.full((B,), t_val, dtype=torch.float32, device=device)."
+            )
         timesteps = timestep
-        if not torch.is_tensor(timesteps):
-            timesteps = torch.tensor([timesteps], dtype=torch.long, device=x.device)
-        elif timesteps.ndim == 0:
+        if timesteps.ndim == 0:
             timesteps = timesteps.unsqueeze(0).to(x.device)
         if timesteps.shape[0] != B:
             timesteps = timesteps.expand(B)
@@ -146,9 +158,17 @@ class ReturnsConditionedUNet1D(nn.Module):
 
         returns_embed = self.returns_mlp(returns)  # (B, embedding_dim)
 
-        # Fuse: [time_embed | returns_embed] -> temb of shape (B, temb_channels)
-        # This temb is additively injected at every ResidualTemporalBlock1D layer.
-        temb = self.condition_proj(torch.cat([time_embed, returns_embed], dim=-1))
+        # Returns conditioning dropout: zero out returns_embed for a fraction of
+        # the batch during training. Prevents return-overfitting and forces the
+        # UNet to learn trajectory dynamics independent of returns.
+        if self.training and self.condition_dropout > 0:
+            drop_mask = (torch.rand(B, device=returns_embed.device) > self.condition_dropout).float()
+            returns_embed = returns_embed * drop_mask[:, None]
+
+        # Raw concat: [time_embed | returns_embed] -> (B, 2*embedding_dim = 256)
+        # Each block's time_emb_act(Mish) → time_emb(Linear(256, out_ch)) learns
+        # its own projection, matching CBD author's per-block specialization.
+        temb = torch.cat([time_embed, returns_embed], dim=-1)
 
         # Run UNet blocks with the combined temb.
         # DownResnetBlock1D / UpResnetBlock1D / MidResTemporalBlock1D all pass temb

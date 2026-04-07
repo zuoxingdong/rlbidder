@@ -136,6 +136,11 @@ class OfflineDataModule(L.LightningDataModule):
             if "timeStepIndex" in df_train_transitions.columns
             else None
         )
+        costs_normalized = (
+            df_train_transitions["cost"].to_numpy() / df_train_transitions["budget"].to_numpy()
+            if "cost" in df_train_transitions.columns
+            else None
+        )
         buffer = OfflineReplayBuffer(
             buffer_size=len(normalized_state),
             obs_shape=normalized_state.shape[1:],
@@ -150,6 +155,7 @@ class OfflineDataModule(L.LightningDataModule):
             cpa_compliance_ratio=cpa_compliance_ratio,
             pacing_compliance_ratio=pacing_compliance_ratio,
             timeStepIndex=time_step_index,
+            cost=costs_normalized,
         )
         logger.info("Training replay buffer created: %s samples using %s.", len(normalized_state), reward_col_scaled)
         

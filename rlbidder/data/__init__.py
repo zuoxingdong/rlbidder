@@ -33,6 +33,7 @@ from rlbidder.data.scalers import (
     SmoothClipTransformer,
     FeatureWiseJitter,
     ReturnScaledRewardTransformer,
+    QuantileReturnRewardTransformer,
     OrderPreservingColumnTransformer,
 )
 from rlbidder.data.validation import validate_no_nulls_polars, validate_no_nulls_numpy
@@ -76,6 +77,7 @@ __all__ = [
     "SmoothClipTransformer",
     "FeatureWiseJitter",
     "ReturnScaledRewardTransformer",
+    "QuantileReturnRewardTransformer",
     "OrderPreservingColumnTransformer",
     # validation
     "validate_no_nulls_polars",

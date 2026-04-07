@@ -30,8 +30,13 @@ class FlowMatchingScheduler:
             5-10 steps are typically sufficient for CBD trajectories.
     """
 
-    def __init__(self, num_inference_steps: int = 10) -> None:
+    def __init__(
+        self,
+        num_inference_steps: int = 10,
+        beta_alpha: float = 1.5,
+    ) -> None:
         self.num_inference_steps = num_inference_steps
+        self.beta_alpha = beta_alpha
 
     # ------------------------------------------------------------------
     # Training helpers
@@ -56,7 +61,7 @@ class FlowMatchingScheduler:
             Float32 tensor of shape (B,) with values in [0.001, 1.0).
         """
         t = torch.distributions.Beta(
-            torch.tensor(1.5, device=device),
+            torch.tensor(self.beta_alpha, device=device),
             torch.tensor(1.0, device=device),
         ).sample((batch_size,))
         return t * 0.999 + 0.001
