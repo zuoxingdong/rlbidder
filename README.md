@@ -32,7 +32,7 @@ for research and production.</strong></p>
 
 `rlbidder` is a comprehensive toolkit for training and deploying reinforcement learning agents in online advertising auctions. Built for both **industrial scale** and **research agility**, it provides:
 
-- **Complete offline RL pipeline**: Rust-powered data processing (Polars) → SOTA algorithms (IQL, CQL, DT, GAVE) → parallel evaluation
+- **Complete offline RL pipeline**: Rust-powered data processing (Polars) → SOTA algorithms (IQL, CQL, DT, GAVE, GAS, CBD) → parallel evaluation
 - **Modern ML infrastructure**: PyTorch Lightning multi-GPU training, experiment tracking, automated reproducibility
 - **Production insights**: Interactive dashboards for campaign monitoring, market analytics, and agent behavior analysis
 - **Research rigor**: Statistically robust benchmarking with RLiable metrics, tuned control baselines, and round-robin evaluation
@@ -43,7 +43,7 @@ Whether you're deploying bidding systems at scale or researching novel RL method
 
 ## 🎯 Who Should Use rlbidder?
 
-**Researchers** looking to experiment with SOTA offline RL algorithms (IQL, CQL, DT, GAVE, GAS) on realistic auction data with rigorous benchmarking.
+**Researchers** looking to experiment with SOTA offline RL algorithms (IQL, CQL, DT, GAVE, GAS, CBD) on realistic auction data with rigorous benchmarking.
 
 **AdTech Practitioners** comparing RL agents against classic baselines (PID, BudgetPacer) before production deployment.
 
@@ -60,10 +60,11 @@ Whether you're deploying bidding systems at scale or researching novel RL method
 - **Feature engineering**: Drop-in scikit-learn-style transformers (Symlog, Winsorizer, ReturnScaledReward) for states, actions, and rewards
 
 ### **State-of-the-Art RL Algorithms**
-- **Comprehensive baselines**: Classic control (Heuristic, BudgetPacer, PID) and learning-based methods (BC, CQL, IQL, DT, GAVE, GAS)
+- **Comprehensive baselines**: Classic control (BudgetPacer, PID) and learning-based methods (BC, CQL, IQL, DT, GAVE, GAS, CBD)
 - **HL-Gauss Distributional RL**: Smooth Gaussian-based distributional Q-learning for improved uncertainty quantification, advancing beyond standard categorical approaches
 - **Efficient ensemble critics**: Leverage `torch.vmap` for vectorized ensemble operations—much faster than traditional loop-based implementations
 - **Numerically stable stochastic policies**: DreamerV3-style `SigmoidRangeStd` and TorchRL-style `BiasedSoftplus` to avoid numerical instabilities from exp/log operations
+- **Diffusion-based bidding (CBD)**: Causal auto-Bidding via Diffusion with Flow Matching scheduler and 1D UNet architecture for generative action modeling
 
 ### **Modern Transformer Stack (LLM-Grade)**
 - **FlashAttention (SDPA)**: Uses latest PyTorch scaled dot-product attention API for accelerated training
@@ -83,7 +84,7 @@ Whether you're deploying bidding systems at scale or researching novel RL method
 - **Modular design**: Enables both production readiness and rapid prototyping
 - **PyTorch Lightning**: Reduce boilerplate code, automatic mixed precision, gradient accumulation
 - **Draccus configuration**: Type-safe dataclass-to-CLI with hierarchical configs, dot-notation overrides, and zero boilerplate
-- **Local experiment tracking**: AIM for experiment management without external cloud dependencies
+- **Local experiment tracking**: Trackio for experiment management without external cloud dependencies
 
 ### **Comparison with AuctionNet**
 
@@ -97,6 +98,7 @@ Whether you're deploying bidding systems at scale or researching novel RL method
 | **Positional Encoding** | Learned | **RoPE** ✨ |
 | **Policy Stability** | exp(log_std) | **SigmoidRangeStd/BiasedSoftplus** ✨ |
 | **Parallel Evaluation** | ❌ | **ProcessPool + Round-robin** ✨ |
+| **Diffusion Models** | ❌ | **Flow Matching + UNet1D** ✨ |
 | **Visualization** | ❌ | **Production Dashboards** ✨ |
 
 ---
@@ -104,6 +106,36 @@ Whether you're deploying bidding systems at scale or researching novel RL method
 ## 📊 Benchmarking Results
 
 We evaluate all agents using rigorous statistical methods across multiple delivery periods with round-robin testing and multi-seed evaluation. The evaluation protocol follows RLiable best practices for statistically reliable algorithm comparison.
+
+### Mean Returns (per delivery period)
+
+| Agent | P14 | P15 | P16 | P17 | P18 | P19 | P20 | Avg |
+|-------|-----|-----|-----|-----|-----|-----|-----|-----|
+| **IQL** | **41.96** | **39.35** | **38.65** | 39.60 | **39.60** | 41.48 | **39.38** | **40.11** |
+| CBD | 39.39 | 38.77 | 38.10 | 39.41 | 37.94 | **41.53** | 39.02 | 39.41 |
+| GAS | 39.08 | 39.17 | 36.92 | 38.95 | 38.73 | 41.19 | 39.10 | 38.95 |
+| CQL | 39.73 | 38.22 | 37.40 | 38.87 | 38.44 | **41.67** | 38.38 | 38.87 |
+| BC | 37.37 | 36.22 | 36.11 | 37.41 | 38.53 | 40.49 | 36.62 | 37.41 |
+| DT | 36.98 | 34.90 | 34.56 | 36.17 | 34.60 | 39.36 | 35.97 | 36.17 |
+| PIDBudgetPacer | 34.37 | 34.35 | 33.92 | 34.59 | 33.39 | 37.55 | 34.26 | 34.59 |
+| FTRL | 33.99 | 34.76 | 32.74 | 34.51 | 33.36 | 38.51 | 33.15 | 34.51 |
+| BudgetPacer | 32.88 | 34.56 | 34.00 | 34.10 | 32.49 | 35.68 | 33.89 | 34.10 |
+| ValueScaledCPA | 30.35 | 30.00 | 30.58 | 30.24 | 28.20 | 33.62 | 28.86 | 30.24 |
+
+### Mean Score (per delivery period)
+
+| Agent | P14 | P15 | P16 | P17 | P18 | P19 | P20 | Avg |
+|-------|-----|-----|-----|-----|-----|-----|-----|-----|
+| **CBD** | 35.15 | **34.33** | **33.99** | **35.13** | **34.04** | **37.62** | **33.97** | **35.13** |
+| IQL | **37.10** | 33.87 | 32.77 | 34.54 | 33.91 | 36.46 | 33.22 | 34.54 |
+| GAS | 34.60 | 34.70 | 32.47 | 34.20 | 33.54 | 36.75 | 33.63 | 34.20 |
+| CQL | 35.55 | 32.80 | 32.80 | 33.94 | 33.19 | 37.50 | 32.30 | 33.94 |
+| DT | 34.08 | 32.99 | 31.57 | 33.33 | 32.07 | 36.48 | 32.57 | 33.33 |
+| BC | 32.83 | 32.32 | 31.68 | 32.87 | 33.33 | 36.01 | 32.36 | 32.87 |
+| FTRL | 30.13 | 32.22 | 29.78 | 31.41 | 30.33 | 35.33 | 30.10 | 31.41 |
+| PIDBudgetPacer | 29.12 | 30.51 | 30.05 | 30.24 | 28.93 | 33.39 | 29.57 | 30.24 |
+| ValueScaledCPA | 28.56 | 28.29 | 28.61 | 28.32 | 26.32 | 31.27 | 27.05 | 28.32 |
+| BudgetPacer | 26.23 | 27.86 | 27.53 | 27.63 | 25.83 | 29.53 | 27.62 | 27.63 |
 
 <table>
   <tr>
@@ -275,13 +307,13 @@ Each module handles a specific aspect of the RL bidding pipeline:
 
 | Module | Description | Key Classes/Functions |
 | --- | --- | --- |
-| 📚 `rlbidder.agents` | Offline RL agents and control baselines | `IQLModel`, `CQLModel`, `DTModel`, `GAVEModel`, `BudgetPacerBiddingAgent` |
-| 🔧 `rlbidder.data` | Data processing, scalers, and datasets | `OfflineDataModule`, `TrajDataset`, `SymlogTransformer`, `WinsorizerTransformer` |
-| 🏪 `rlbidder.envs` | Auction simulation and value sampling | `OnlineAuctionEnv`, `ValueSampler`, `sample_conversions` |
-| 🎯 `rlbidder.evaluation` | Multi-agent evaluation and metrics | `ParallelOnlineCampaignEvaluator`, `OnlineCampaignEvaluator` |
-| 🧠 `rlbidder.models` | Neural network building blocks | `StochasticActor`, `EnsembledQNetwork`, `NormalHead`, `HLGaussLoss` |
-| 📊 `rlbidder.viz` | Interactive dashboards and analytics | `create_campaign_dashboard`, `create_market_dashboard`, `plot_rliable_metrics` |
-| 🛠️ `rlbidder.utils` | Utilities and helpers | `set_seed`, `regression_report`, `_metric_to_float` |
+| 📚 `rlbidder.agents` | Offline RL agents and control baselines | `IQLModel`, `CQLModel`, `DTModel`, `GAVEModel`, `GASModel`, `CBDModel`, `BudgetPacerBiddingAgent` |
+| 🔧 `rlbidder.data` | Data processing, scalers, and datasets | `OfflineDataModule`, `OfflineDTDataModule`, `OfflineDDDataModule`, `TrajDataset`, `SymlogTransformer`, `WinsorizerTransformer` |
+| 🏪 `rlbidder.envs` | Auction simulation and value sampling | `AuctionSimulator`, `ValueSampler`, `sample_pValues_and_conversions_scipy` |
+| 🎯 `rlbidder.evaluation` | Multi-agent evaluation and metrics | `ParallelOnlineCampaignEvaluator`, `OnlineCampaignEvaluator`, `OfflineCampaignEvaluator` |
+| 🧠 `rlbidder.models` | Neural network building blocks | `StochasticActor`, `EnsembledQNetwork`, `NormalHead`, `HLGaussLoss`, `CBDDiffuser`, `FlowMatchingScheduler` |
+| 📊 `rlbidder.viz` | Interactive dashboards and analytics | `plot_campaign_simulation_metrics`, `plot_auction_market_overview`, `plot_interval_estimates` |
+| 🛠️ `rlbidder.utils` | Utilities and helpers | `generate_seeds`, `regression_report`, `_metric_to_float` |
 
 ---
 
