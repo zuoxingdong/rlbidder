@@ -145,7 +145,7 @@ class DTModel(TrainingLogMixin, L.LightningModule):
         sch_dt = self.lr_schedulers() if self.hparams.use_lr_scheduler else None
         fix_global_step_for_multi_optimizers(self.trainer, opt_alpha)
 
-        states, actions, rewards, penalties, dones, rtgs, time_steps, mask = batch
+        states, actions, rewards, _costs, dones, rtgs, time_steps, mask = batch
 
         states = self.state_universe.process_training(states)
 

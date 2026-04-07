@@ -43,7 +43,7 @@ class DataConfig:
     dd_traj_path: str = str(PROJECT_ROOT / "data" / "processed" / "trajectories.npz")
     data_dir: str = str(PROJECT_ROOT / "data" / "processed")
     scaler_dir: str = str(PROJECT_ROOT / "data" / "scaled_transitions")
-    batch_size: int = 256
+    batch_size: int = 512
     seq_len: int = NUM_TICKS
     seed: int = DEFAULT_SEED
     evaluator_type: str = "offline"  # "offline" | "online" for validation
@@ -58,20 +58,20 @@ class ModelConfig:
     action_dim: int = 1
     seq_len: int = NUM_TICKS
     embedding_dim: int = 256
-    lr: float = 2.49e-4
-    use_lr_scheduler: bool = False
-    lr_warmup_steps: int = 30_000
-    lr_constant_steps: int = 180_000
-    lr_min: float = 1e-8
+    condition_dropout: float = 0.25  # Returns conditioning dropout (training only)
+    lr: float = 7.154e-5
     num_inference_steps: int = 10
+    fm_beta_alpha: float = 1.5      # Beta(alpha, 1) for FM timestep sampling
     target_return: float = 1.0
-    target_entropy: float = -1.907  # IDM entropy target
-    alpha_init_value: float = 0.442  # Initial IDM entropy temperature
-    idm_bc_alpha: float = 0.525     # NLL weight vs entropy
+    target_entropy: float = -0.7    # IDM entropy target (matches natural equilibrium)
+    alpha_init_value: float = 0.1    # Initial IDM entropy temperature (low to avoid std explosion)
+    idm_bc_alpha: float = 2.0       # NLL weight vs entropy (must dominate alpha_init)
+    w_idm: float = 0.5             # IDM loss weight (diffusion loss fixed at 1.0)
     idm_hidden_dim: int = 512      # Hidden dimension for inverse dynamics MLP
-    idm_std_softplus_bias: float = 1.38  # Scaled action std from scale_transitions.py
+    idm_std_softplus_bias: float = 0.258  # Scaled action std from scale_transitions.py
     aligner_lambda: float = 0.1    # Gradient step size for the Aligner at inference (Eq. 14)
     val_use_aligner: bool = False  # Whether to use the Aligner during validation
+    idm_grad_clip_norm: float | None = 1.0  # Max gradient norm for IDM params (None to disable)
     val_metric: str = "mean_score"
 
 
@@ -146,22 +146,22 @@ def main(cfg: Config = Config()) -> None:
         action_dim=cfg.model_cfg.action_dim,
         seq_len=cfg.model_cfg.seq_len,
         embedding_dim=cfg.model_cfg.embedding_dim,
+        condition_dropout=cfg.model_cfg.condition_dropout,
         lr=cfg.model_cfg.lr,
-        use_lr_scheduler=cfg.model_cfg.use_lr_scheduler,
-        lr_warmup_steps=cfg.model_cfg.lr_warmup_steps,
-        lr_constant_steps=cfg.model_cfg.lr_constant_steps,
-        lr_min=cfg.model_cfg.lr_min,
         num_inference_steps=cfg.model_cfg.num_inference_steps,
+        fm_beta_alpha=cfg.model_cfg.fm_beta_alpha,
         target_return=cfg.model_cfg.target_return,
         target_entropy=cfg.model_cfg.target_entropy,
         alpha_init_value=cfg.model_cfg.alpha_init_value,
         idm_bc_alpha=cfg.model_cfg.idm_bc_alpha,
+        w_idm=cfg.model_cfg.w_idm,
         idm_hidden_dim=cfg.model_cfg.idm_hidden_dim,
         idm_std_softplus_bias=cfg.model_cfg.idm_std_softplus_bias,
         aligner_lambda=cfg.model_cfg.aligner_lambda,
         return_model_dir=cfg.train_cfg.return_model_dir,
         return_model_checkpoint_file=cfg.train_cfg.return_model_checkpoint_file,
         val_use_aligner=cfg.model_cfg.val_use_aligner,
+        idm_grad_clip_norm=cfg.model_cfg.idm_grad_clip_norm,
     )
 
     checkpoint_callback = ModelCheckpoint(

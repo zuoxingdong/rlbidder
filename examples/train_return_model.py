@@ -116,7 +116,6 @@ def main(cfg: Config = Config()) -> None:
         intermediate_size=cfg.model_cfg.intermediate_size,
         num_layers=cfg.model_cfg.num_layers,
         num_heads=cfg.model_cfg.num_heads,
-        dropout=cfg.model_cfg.dropout,
         model_dim=cfg.model_cfg.model_dim,
         dim_mults=cfg.model_cfg.dim_mults,
     )

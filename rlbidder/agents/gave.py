@@ -293,7 +293,7 @@ class GAVEModel(TrainingLogMixin, L.LightningModule):
         fix_global_step_for_multi_optimizers(self.trainer, opt_alpha)
 
         # Unpack batch (align with OfflineDTDataModule as used by DT)
-        states, actions, rewards, penalties, dones, rtgs, time_steps, mask = batch
+        states, actions, rewards, _costs, dones, rtgs, time_steps, mask = batch
         states = self.state_universe.process_training(states)
         time_steps = time_steps.masked_fill(~mask.to(torch.bool), 0)  # mask out padding timesteps explicitly
 

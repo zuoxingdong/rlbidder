@@ -229,6 +229,7 @@ class GASModel(TrainingLogMixin, L.LightningModule):
         loss_coeff_value: float = 100.0,
         loss_coeff_critic: float = 0.1,
         state_spec_name: str = "auctionnet_16",
+        reweight_w: float = 0.005,
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
@@ -335,15 +336,16 @@ class GASModel(TrainingLogMixin, L.LightningModule):
         opt = self.optimizers()
         sch = self.lr_schedulers() if self.hparams.use_lr_scheduler else None
 
-        states, actions, rewards, penalties, dones, rtgs, time_steps, mask = batch
+        states, actions, rewards, costs, dones, rtgs, time_steps, mask = batch
         time_steps = time_steps.masked_fill(~mask.to(torch.bool), 0)  # mask out padding timesteps
         scaled_rtgs = rtgs / self.hparams.rtg_scale
 
         # Process states for spec slicing
         states = self.state_universe.process_training(states)
 
-        # CPA-penalty reward shaping
-        rewards = rewards * penalties
+        # Additive per-step ROI bonus: r̃_t = r_t + w · clip(r_t / (cost_t/budget), 0, 1)
+        cpa_term = (rewards / (costs + 1e-8)).clamp(0.0, 1.0)
+        rewards = rewards + self.hparams.reweight_w * cpa_term
 
         # Scale rewards
         rewards = rewards * self.hparams.reward_scale + self.hparams.reward_bias

@@ -24,10 +24,7 @@ from rlbidder.agents.get_baseline_agent_configs import get_baseline_agent_config
 from rlbidder.constants import DEFAULT_SEED, NUM_TICKS
 from rlbidder.evaluation import summarize_agent_scores
 from rlbidder.models.diffusion import CBDConfig, CBDDiffuser
-from rlbidder.models.optim import (
-    LinearWarmupConstantCosineAnnealingLR,
-    fix_global_step_for_multi_optimizers,
-)
+from rlbidder.models.optim import fix_global_step_for_multi_optimizers
 from rlbidder.models.transformers import DTInferenceBuffer
 from rlbidder.state_universe.specs import get_state_spec
 from rlbidder.state_universe.universe import StateUniverse
@@ -63,22 +60,22 @@ class CBDModel(L.LightningModule):
         action_dim: int = 1,
         seq_len: int = NUM_TICKS,
         embedding_dim: int = 128,
+        condition_dropout: float = 0.25,
         lr: float = 1e-4,
-        use_lr_scheduler: bool = False,
-        lr_warmup_steps: int = 50_000,
-        lr_constant_steps: int = 300_000,
-        lr_min: float = 1e-8,
         num_inference_steps: int = 10,
+        fm_beta_alpha: float = 1.5,
         target_return: float = 1.0,
         target_entropy: float = -0.5,
         alpha_init_value: float = 0.1,
         idm_bc_alpha: float = 1.0,
+        w_idm: float = 0.1,
         idm_hidden_dim: int = 256,
         idm_std_softplus_bias: float = 1.38,
         aligner_lambda: float = 0.1,
         return_model_dir: str | None = None,
         return_model_checkpoint_file: str = "best.ckpt",
         val_use_aligner: bool = False,
+        idm_grad_clip_norm: float | None = 1.0,
     ) -> None:
         super().__init__()
         spec = get_state_spec(state_spec_name)
@@ -93,10 +90,13 @@ class CBDModel(L.LightningModule):
             state_dim=effective_state_dim,
             action_dim=action_dim,
             embedding_dim=embedding_dim,
+            condition_dropout=condition_dropout,
             num_inference_steps=num_inference_steps,
+            fm_beta_alpha=fm_beta_alpha,
             target_entropy=target_entropy,
             alpha_init_value=alpha_init_value,
             idm_bc_alpha=idm_bc_alpha,
+            w_idm=w_idm,
             idm_hidden_dim=idm_hidden_dim,
             idm_std_softplus_bias=idm_std_softplus_bias,
             aligner_lambda=aligner_lambda,
@@ -128,22 +128,7 @@ class CBDModel(L.LightningModule):
             fused=True,
         )
 
-        if not self.hparams.use_lr_scheduler:
-            return ({"optimizer": opt_unet}, {"optimizer": opt_idm})
-
-        sch_unet = LinearWarmupConstantCosineAnnealingLR(
-            optimizer=opt_unet,
-            warmup_epochs=self.hparams.lr_warmup_steps,
-            max_epochs=self.trainer.max_steps,
-            constant_epochs=self.hparams.lr_constant_steps,
-            warmup_start_lr=self.hparams.lr_min,
-            eta_min=self.hparams.lr_min,
-            last_epoch=-1,
-        )
-        return (
-            {"optimizer": opt_unet, "lr_scheduler": {"scheduler": sch_unet}},
-            {"optimizer": opt_idm},
-        )
+        return ({"optimizer": opt_unet}, {"optimizer": opt_idm})
 
     def training_step(self, batch: tuple[torch.Tensor, ...], batch_idx: int) -> None:
         """Training step for CBD-Completer."""
@@ -170,6 +155,12 @@ class CBDModel(L.LightningModule):
 
         # Backward pass
         self.manual_backward(loss)
+
+        # Clip IDM gradients (NLL can spike; diffusion loss is naturally smooth)
+        if self.hparams.idm_grad_clip_norm is not None:
+            torch.nn.utils.clip_grad_norm_(
+                self.diffuser.idm.parameters(), max_norm=self.hparams.idm_grad_clip_norm,
+            )
 
         # Optimizer steps
         opt_unet.step()

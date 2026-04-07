@@ -127,8 +127,8 @@ class ReturnModelModule(L.LightningModule):
         if not self._val_preds:
             return
 
-        preds = torch.cat(self._val_preds).numpy().flatten()
-        targets = torch.cat(self._val_targets).numpy().flatten()
+        preds = torch.cat(self._val_preds).float().numpy().flatten()
+        targets = torch.cat(self._val_targets).float().numpy().flatten()
         self._val_preds.clear()
         self._val_targets.clear()
 

@@ -50,8 +50,8 @@ class ModelConfig:
     num_q_models: int = 6
     # Critic HLG (Q-network)
     hlg_q_num_atoms: int = 101
-    hlg_q_vmin: float = -7.0
-    hlg_q_vmax: float = 29.0
+    hlg_q_vmin: float = 0.0
+    hlg_q_vmax: float = 50.0
     hlg_q_sigma_to_bin_width_ratio: float = 1.0
     hlg_q_prior_scale: float = 0.2
     # Optimization
@@ -67,6 +67,7 @@ class ModelConfig:
     grad_clip_norm: float = 0.1
     expectile_tau: float = 0.9
     val_metric: str = "mean_score"
+    reweight_w: float = 0.005
 
 
 @dataclass
@@ -156,6 +157,7 @@ def main(
         grad_clip_norm=cfg.model_cfg.grad_clip_norm,
         val_metric=cfg.model_cfg.val_metric,
         state_spec_name=cfg.model_cfg.state_spec_name,
+        reweight_w=cfg.model_cfg.reweight_w,
     )
 
     checkpoint_callback = ModelCheckpoint(

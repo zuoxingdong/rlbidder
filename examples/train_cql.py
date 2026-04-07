@@ -41,15 +41,15 @@ class ModelConfig:
     action_dim: int = 1
     gamma: float = 0.99
     tau: float = 0.005
-    reward_scale: float = 1.0
-    reward_bias: float = 0.0
+    reward_scale: float = 14.0
+    reward_bias: float = 0.9
     cpa_penalty_beta: float = 2.0
     actor_hidden_sizes: list[int] = field(default_factory=lambda: [512, 512, 512])
     critic_hidden_sizes: list[int] = field(default_factory=lambda: [512, 512, 512])
     num_models: int = 5
     hlg_q_num_atoms: int = 101
     hlg_q_vmin: float = 0.0
-    hlg_q_vmax: float = 20.0
+    hlg_q_vmax: float = 50.0
     hlg_q_sigma_to_bin_width_ratio: float = 0.75
     hlg_q_prior_scale: float = 40.9
     lr: float = 3e-4
@@ -69,6 +69,7 @@ class ModelConfig:
     ood_uniform_max: float = 100.0
     grad_clip_norm: float = 1.0
     val_metric: str = "mean_score"
+    reweight_w: float = 0.005
 
 
 @dataclass
@@ -162,6 +163,7 @@ def main(
         grad_clip_norm=cfg.model_cfg.grad_clip_norm,
         val_metric=cfg.model_cfg.val_metric,
         state_spec_name=cfg.model_cfg.state_spec_name,
+        reweight_w=cfg.model_cfg.reweight_w,
     )
 
     checkpoint_callback = ModelCheckpoint(

@@ -50,31 +50,32 @@ class ModelConfig:
     num_heads: int = 8
     lr: float = 1e-4
     weight_decay: float = 0.01  # standard transformer weight decay on weight matrices
-    rtg_scale: float = 40.0  # score-to-go P90 (dense rewards); must match backbone DT rtg_scale (same dataset)
+    rtg_scale: float = 45.0  # score-to-go P90 (dense rewards); must match backbone DT rtg_scale (same dataset)
     target_rtg: float = 2.0
-    use_lr_scheduler: bool = True
+    use_lr_scheduler: bool = False
     lr_warmup_steps: int = 30_000
     lr_constant_steps: int = 180_000
     lr_min: float = 1e-8
     val_metric: str = "mean_score"
-    reward_scale: float = 1.0
-    reward_bias: float = 0.0
+    reward_scale: float = 14.0
+    reward_bias: float = 0.9
     gamma: float = 0.99
     tau: float = 0.01
-    expectile: float = 0.7
+    expectile: float = 0.9
     critic_grad_clip_norm: float = 10.0
     num_q_models: int = 5
     num_networks: int = 3
     q_bottom_k: int = 2
     num_q_eval_actions: int = 20
-    action_sampling_ratio: float = 0.01  # +/- percentage around base action (e.g., 0.01 => [0.99, 1.01])
+    action_sampling_ratio: float = 0.05  # +/- percentage around base action (e.g., 0.05 => [0.95, 1.05])
     hlg_q_num_atoms: int = 151
     hlg_q_vmin: float = 0.0
-    hlg_q_vmax: float = 10.0
-    hlg_q_sigma_to_bin_width_ratio: float = 0.75
-    hlg_q_prior_scale: float = 40.9
-    loss_coeff_value: float = 100.0
-    loss_coeff_critic: float = 0.1
+    hlg_q_vmax: float = 55.0
+    hlg_q_sigma_to_bin_width_ratio: float = 1.0
+    hlg_q_prior_scale: float = 0.2
+    loss_coeff_value: float = 1.0
+    loss_coeff_critic: float = 0.5
+    reweight_w: float = 0.005
 
 
 @dataclass
@@ -175,6 +176,7 @@ def main(
         loss_coeff_value=cfg.model_cfg.loss_coeff_value,
         loss_coeff_critic=cfg.model_cfg.loss_coeff_critic,
         state_spec_name=cfg.model_cfg.state_spec_name,
+        reweight_w=cfg.model_cfg.reweight_w,
     )
 
     checkpoint_callback = ModelCheckpoint(

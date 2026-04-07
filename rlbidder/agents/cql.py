@@ -64,6 +64,7 @@ class CQLModel(TrainingLogMixin, L.LightningModule):
         grad_clip_norm: float = 1.0,
         val_metric: str = "mean_score",
         state_spec_name: str = "auctionnet_16",
+        reweight_w: float = 0.005,
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
@@ -446,16 +447,12 @@ class CQLModel(TrainingLogMixin, L.LightningModule):
         # Fix global step tracking for multiple optimizers
         fix_global_step_for_multi_optimizers(self.trainer, opt_alpha, opt_qf, opt_alpha_prime)
 
-        states, actions, rewards, next_states, dones, cpa_compliance_ratios, pacing_compliance_ratios, time_step_indices = batch
+        states, actions, rewards, next_states, dones, cpa_compliance_ratios, pacing_compliance_ratios, time_step_indices, costs = batch
         states = self.state_universe.process_training(states)
         next_states = self.state_universe.process_training(next_states)
-        # CPA-penalty reward shaping
-        penalty = torch.where(
-            cpa_compliance_ratios > 0,
-            (cpa_compliance_ratios.clip(0, 1) ** self.hparams.cpa_penalty_beta),
-            1,
-        )
-        rewards = rewards * penalty
+        # Additive per-step ROI bonus: r̃_t = r_t + w · clip(r_t / (cost_t/budget), 0, 1)
+        cpa_term = (rewards / (costs + 1e-8)).clamp(0.0, 1.0)
+        rewards = rewards + self.hparams.reweight_w * cpa_term
         # Scale rewards
         rewards = rewards * self.hparams.reward_scale + self.hparams.reward_bias
 
