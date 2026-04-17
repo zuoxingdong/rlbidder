@@ -39,35 +39,35 @@ class DataConfig:
 class ModelConfig:
     state_spec_name: str = DEFAULT_STATE_SPEC
     action_dim: int = 1
-    gamma: float = 0.99
+    gamma: float = 0.98
     tau: float = 0.005
     reward_scale: float = 14.0
     reward_bias: float = 0.9
     cpa_penalty_beta: float = 2.0
-    actor_hidden_sizes: list[int] = field(default_factory=lambda: [512, 512, 512])
-    critic_hidden_sizes: list[int] = field(default_factory=lambda: [512, 512, 512])
-    num_models: int = 5
+    actor_hidden_sizes: list[int] = field(default_factory=lambda: [1024] * 5)
+    critic_hidden_sizes: list[int] = field(default_factory=lambda: [1024] * 5)
+    num_models: int = 6
     hlg_q_num_atoms: int = 101
     hlg_q_vmin: float = 0.0
     hlg_q_vmax: float = 50.0
     hlg_q_sigma_to_bin_width_ratio: float = 0.75
-    hlg_q_prior_scale: float = 40.9
-    lr: float = 3e-4
+    hlg_q_prior_scale: float = 5.0
+    lr: float = 2e-4
     use_actor_scheduler: bool = True
     temperature: float = 1.0
     cql_alpha: float = 0.01
     n_actions: int = 30
     cql_target_action_gap: float = 10.0
-    bc_alpha: float = 0.01
-    alpha_init_value: float = 0.1
-    target_entropy: float = -0.5
-    enable_q_normalization: bool = True
-    mean_l2_coeff: float = 0.00001  # Coefficient on E[mean^2] regularizer
-    std_l2_coeff: float = 0.0001   # Coefficient on E[std^2] regularizer
+    bc_alpha: float = 0.04
+    alpha_init_value: float = 1.0
+    target_entropy: float = -0.1
+    enable_q_normalization: bool = False
+    mean_l2_coeff: float = 1e-4  # Coefficient on E[mean^2] regularizer
+    std_l2_coeff: float = 0.0   # Coefficient on E[std^2] regularizer
     std_softplus_bias: float = 1.38
     ood_uniform_min: float = 0.0
     ood_uniform_max: float = 100.0
-    grad_clip_norm: float = 1.0
+    grad_clip_norm: float = 0.1
     val_metric: str = "mean_score"
     reweight_w: float = 0.005
 
@@ -86,7 +86,7 @@ class CheckpointConfig:
 class EarlyStoppingConfig:
     monitor: str | None = None  # if None, use the monitor key from ModelConfig
     mode: str = "max"
-    patience: int = 100
+    patience: int = 200
     strict: bool = False
 
 

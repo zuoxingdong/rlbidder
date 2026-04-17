@@ -32,7 +32,7 @@ for research and production.</strong></p>
 
 `rlbidder` is a comprehensive toolkit for training and deploying reinforcement learning agents in online advertising auctions. Built for both **industrial scale** and **research agility**, it provides:
 
-- **Complete offline RL pipeline**: Rust-powered data processing (Polars) → SOTA algorithms (IQL, CQL, DT, GAVE, GAS, CBD) → parallel evaluation
+- **Complete offline RL pipeline**: Rust-powered data processing (Polars) → SOTA algorithms (IQL, CQL, DT, GAVE, GAS, QGA, CBD) → parallel evaluation
 - **Modern ML infrastructure**: PyTorch Lightning multi-GPU training, experiment tracking, automated reproducibility
 - **Production insights**: Interactive dashboards for campaign monitoring, market analytics, and agent behavior analysis
 - **Research rigor**: Statistically robust benchmarking with RLiable metrics, tuned control baselines, and round-robin evaluation
@@ -43,7 +43,7 @@ Whether you're deploying bidding systems at scale or researching novel RL method
 
 ## 🎯 Who Should Use rlbidder?
 
-**Researchers** looking to experiment with SOTA offline RL algorithms (IQL, CQL, DT, GAVE, GAS, CBD) on realistic auction data with rigorous benchmarking.
+**Researchers** looking to experiment with SOTA offline RL algorithms (IQL, CQL, DT, GAVE, GAS, QGA, CBD) on realistic auction data with rigorous benchmarking.
 
 **AdTech Practitioners** comparing RL agents against classic baselines (PID, BudgetPacer) before production deployment.
 
@@ -60,7 +60,7 @@ Whether you're deploying bidding systems at scale or researching novel RL method
 - **Feature engineering**: Drop-in scikit-learn-style transformers (Symlog, Winsorizer, ReturnScaledReward) for states, actions, and rewards
 
 ### **State-of-the-Art RL Algorithms**
-- **Comprehensive baselines**: Classic control (BudgetPacer, PID) and learning-based methods (BC, CQL, IQL, DT, GAVE, GAS, CBD)
+- **Comprehensive baselines**: Classic control (BudgetPacer, PID) and learning-based methods (BC, CQL, IQL, DT, GAVE, GAS, QGA, CBD)
 - **HL-Gauss Distributional RL**: Smooth Gaussian-based distributional Q-learning for improved uncertainty quantification, advancing beyond standard categorical approaches
 - **Efficient ensemble critics**: Leverage `torch.vmap` for vectorized ensemble operations—much faster than traditional loop-based implementations
 - **Numerically stable stochastic policies**: DreamerV3-style `SigmoidRangeStd` and TorchRL-style `BiasedSoftplus` to avoid numerical instabilities from exp/log operations
@@ -111,31 +111,33 @@ We evaluate all agents using rigorous statistical methods across multiple delive
 
 | Agent | P14 | P15 | P16 | P17 | P18 | P19 | P20 | Avg |
 |-------|-----|-----|-----|-----|-----|-----|-----|-----|
-| **IQL** | **41.96** | **39.35** | **38.65** | 39.60 | **39.60** | 41.48 | **39.38** | **40.11** |
-| CBD | 39.39 | 38.77 | 38.10 | 39.41 | 37.94 | **41.53** | 39.02 | 39.41 |
-| GAS | 39.08 | 39.17 | 36.92 | 38.95 | 38.73 | 41.19 | 39.10 | 38.95 |
-| CQL | 39.73 | 38.22 | 37.40 | 38.87 | 38.44 | **41.67** | 38.38 | 38.87 |
-| BC | 37.37 | 36.22 | 36.11 | 37.41 | 38.53 | 40.49 | 36.62 | 37.41 |
-| DT | 36.98 | 34.90 | 34.56 | 36.17 | 34.60 | 39.36 | 35.97 | 36.17 |
-| PIDBudgetPacer | 34.37 | 34.35 | 33.92 | 34.59 | 33.39 | 37.55 | 34.26 | 34.59 |
-| FTRL | 33.99 | 34.76 | 32.74 | 34.51 | 33.36 | 38.51 | 33.15 | 34.51 |
-| BudgetPacer | 32.88 | 34.56 | 34.00 | 34.10 | 32.49 | 35.68 | 33.89 | 34.10 |
-| ValueScaledCPA | 30.35 | 30.00 | 30.58 | 30.24 | 28.20 | 33.62 | 28.86 | 30.24 |
+| **CBD** | 40.65 | 38.97 | 38.53 | **41.15** | 39.38 | **43.60** | 39.33 | **40.23** |
+| IQL | **41.96** | 39.35 | **38.65** | 40.33 | 39.60 | 41.48 | **39.38** | 40.11 |
+| CQL | 40.46 | 39.58 | 38.61 | 38.60 | **40.28** | 41.18 | 39.20 | 39.70 |
+| QGA | 39.39 | **39.66** | 37.42 | 38.58 | 38.65 | 40.97 | 39.19 | 39.12 |
+| GAS | 39.08 | 39.17 | 36.92 | 38.45 | 38.73 | 41.19 | 39.10 | 38.95 |
+| BC | 37.37 | 36.22 | 36.11 | 36.54 | 38.53 | 40.49 | 36.62 | 37.41 |
+| DT | 36.15 | 33.76 | 34.60 | 35.48 | 33.86 | 39.42 | 34.07 | 35.33 |
+| PIDBudgetPacer | 34.37 | 34.35 | 33.92 | 34.33 | 33.39 | 37.55 | 34.26 | 34.59 |
+| FTRL | 33.99 | 34.76 | 32.74 | 35.04 | 33.36 | 38.51 | 33.15 | 34.51 |
+| BudgetPacer | 32.88 | 34.56 | 34.00 | 35.24 | 32.49 | 35.68 | 33.89 | 34.10 |
+| ValueScaledCPA | 30.35 | 30.00 | 30.58 | 30.05 | 28.20 | 33.62 | 28.86 | 30.24 |
 
 ### Mean Score (per delivery period)
 
 | Agent | P14 | P15 | P16 | P17 | P18 | P19 | P20 | Avg |
 |-------|-----|-----|-----|-----|-----|-----|-----|-----|
-| **CBD** | 35.15 | **34.33** | **33.99** | **35.13** | **34.04** | **37.62** | **33.97** | **35.13** |
-| IQL | **37.10** | 33.87 | 32.77 | 34.54 | 33.91 | 36.46 | 33.22 | 34.54 |
-| GAS | 34.60 | 34.70 | 32.47 | 34.20 | 33.54 | 36.75 | 33.63 | 34.20 |
-| CQL | 35.55 | 32.80 | 32.80 | 33.94 | 33.19 | 37.50 | 32.30 | 33.94 |
-| DT | 34.08 | 32.99 | 31.57 | 33.33 | 32.07 | 36.48 | 32.57 | 33.33 |
-| BC | 32.83 | 32.32 | 31.68 | 32.87 | 33.33 | 36.01 | 32.36 | 32.87 |
-| FTRL | 30.13 | 32.22 | 29.78 | 31.41 | 30.33 | 35.33 | 30.10 | 31.41 |
-| PIDBudgetPacer | 29.12 | 30.51 | 30.05 | 30.24 | 28.93 | 33.39 | 29.57 | 30.24 |
-| ValueScaledCPA | 28.56 | 28.29 | 28.61 | 28.32 | 26.32 | 31.27 | 27.05 | 28.32 |
-| BudgetPacer | 26.23 | 27.86 | 27.53 | 27.63 | 25.83 | 29.53 | 27.62 | 27.63 |
+| **CBD** | 35.44 | 33.48 | **33.21** | **35.99** | 34.28 | **39.81** | **33.88** | **35.16** |
+| IQL | **37.10** | 33.87 | 32.77 | 34.48 | 33.91 | 36.46 | 33.22 | 34.54 |
+| QGA | 35.47 | **35.21** | 32.36 | 33.45 | 34.45 | 36.86 | **33.88** | 34.52 |
+| GAS | 34.60 | 34.70 | 32.47 | 33.71 | 33.54 | 36.75 | 33.63 | 34.20 |
+| CQL | 35.09 | 34.12 | 33.16 | 32.68 | **34.77** | 36.20 | 33.06 | 34.15 |
+| DT | 33.49 | 32.01 | 31.98 | 32.76 | 31.72 | 37.16 | 31.49 | 32.95 |
+| BC | 32.83 | 32.32 | 31.68 | 31.57 | 33.33 | 36.01 | 32.36 | 32.87 |
+| FTRL | 30.13 | 32.22 | 29.78 | 31.97 | 30.33 | 35.33 | 30.10 | 31.41 |
+| PIDBudgetPacer | 29.12 | 30.51 | 30.05 | 30.15 | 28.93 | 33.39 | 29.57 | 30.24 |
+| ValueScaledCPA | 28.56 | 28.29 | 28.61 | 28.11 | 26.32 | 31.27 | 27.05 | 28.32 |
+| BudgetPacer | 26.23 | 27.86 | 27.53 | 28.82 | 25.83 | 29.53 | 27.62 | 27.63 |
 
 <table>
   <tr>
@@ -307,7 +309,7 @@ Each module handles a specific aspect of the RL bidding pipeline:
 
 | Module | Description | Key Classes/Functions |
 | --- | --- | --- |
-| 📚 `rlbidder.agents` | Offline RL agents and control baselines | `IQLModel`, `CQLModel`, `DTModel`, `GAVEModel`, `GASModel`, `CBDModel`, `BudgetPacerBiddingAgent` |
+| 📚 `rlbidder.agents` | Offline RL agents and control baselines | `IQLModel`, `CQLModel`, `DTModel`, `GAVEModel`, `GASModel`, `QGAModel`, `CBDModel`, `BudgetPacerBiddingAgent` |
 | 🔧 `rlbidder.data` | Data processing, scalers, and datasets | `OfflineDataModule`, `OfflineDTDataModule`, `OfflineDDDataModule`, `TrajDataset`, `SymlogTransformer`, `WinsorizerTransformer` |
 | 🏪 `rlbidder.envs` | Auction simulation and value sampling | `AuctionSimulator`, `ValueSampler`, `sample_pValues_and_conversions_scipy` |
 | 🎯 `rlbidder.evaluation` | Multi-agent evaluation and metrics | `ParallelOnlineCampaignEvaluator`, `OnlineCampaignEvaluator`, `OfflineCampaignEvaluator` |

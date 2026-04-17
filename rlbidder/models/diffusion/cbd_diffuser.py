@@ -91,7 +91,7 @@ class CBDDiffuser(nn.Module):
             condition_dropout=config.condition_dropout,
         )
 
-        # Inverse dynamics model
+        # Inverse dynamics model (MLP)
         self.idm = InverseDynamicsModel(
             state_dim=config.state_dim,
             action_dim=config.action_dim,
@@ -285,7 +285,6 @@ class CBDDiffuser(nn.Module):
             Conditioned trajectory of shape (B, H, state_dim).
         """
         T_obs = observed_states.shape[1]
-        x = x.clone()
         x[:, :T_obs, :] = observed_states
         return x
 
@@ -316,32 +315,25 @@ class CBDDiffuser(nn.Module):
         S = self.config.state_dim
         device = observed_states.device
 
-        # Generate full trajectory (no_grad via generate())
+        # Generate trajectory + optional Aligner refinement
         with torch.no_grad():
             trajectory = self.generate(observed_states, returns)
 
-        # Aligner: gradient descent toward target return (Eq. 14).
-        # Minimizes (pred_return - target)^2, so the gradient is self-damping:
-        # grad → 0 as pred_return → target, providing a natural convergence brake.
-        # Operates on the final clean trajectory (not per-step), so the return model sees
-        # in-distribution trajectories — no OOD issue.
         if self.aligner is not None:
             trajectory = trajectory.detach().requires_grad_(True)
             pred_return = self.aligner(trajectory)
             target = torch.full_like(pred_return, returns.mean().item())
-            loss = ((pred_return - target) ** 2).sum()
+            loss = ((pred_return - target) ** 2).mean()
             grad = torch.autograd.grad(loss, trajectory)[0]
             trajectory = (trajectory - self.config.aligner_lambda * grad).detach()
+            trajectory = trajectory.clamp(-1.0, 1.0)
             trajectory = self._apply_conditioning(trajectory, observed_states)
 
-        # Current position in trajectory (0-indexed)
         t = current_timestep
 
-        # Extract states for IDM: [s_{t-2}, s_{t-1}, s_t, s_{t+1}]
-        # Handle boundary cases with zero padding
+        # Extract 4-state window [s_{t-2}, s_{t-1}, s_t, s_{t+1}] for IDM
         s_t = observed_states[:, t:t+1, :] if t < T_obs else trajectory[:, t:t+1, :]
 
-        # s_{t-1} and s_{t-2} from observed states (with zero padding for early timesteps)
         if t >= 1 and t - 1 < T_obs:
             s_t_1 = observed_states[:, t-1:t, :]
         elif t >= 1:
@@ -356,20 +348,12 @@ class CBDDiffuser(nn.Module):
         else:
             s_t_2 = torch.zeros(B, 1, S, device=device)
 
-        # s_{t+1} from generated trajectory
         if t + 1 < H:
-            s_t_1_next = trajectory[:, t+1:t+2, :]
+            s_next = trajectory[:, t+1:t+2, :]
         else:
-            s_t_1_next = torch.zeros(B, 1, S, device=device)
+            s_next = torch.zeros(B, 1, S, device=device)
 
-        # Concatenate state window: [s_{t-2}, s_{t-1}, s_t, s_{t+1}]
-        state_window = torch.cat([s_t_2, s_t_1, s_t, s_t_1_next], dim=-1)  # (B, 1, 4*S)
-        state_window = state_window.squeeze(1)  # (B, 4*S)
-
-        # Predict action via IDM: use deterministic_sample (mean) at inference,
-        # matching DT's inference behaviour with a stochastic Gaussian head.
+        state_window = torch.cat([s_t_2, s_t_1, s_t, s_next], dim=-1).squeeze(1)
         mean, std = self.idm(state_window)
         dist = BiasedSoftplusNormal(loc=mean, scale=std, safe_bound_eps=1e-6)
-        action = dist.deterministic_sample
-
-        return action
+        return dist.deterministic_sample

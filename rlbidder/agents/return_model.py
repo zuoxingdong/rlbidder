@@ -109,7 +109,7 @@ class ReturnModelModule(L.LightningModule):
         )
 
     def training_step(self, batch: tuple, batch_idx: int) -> torch.Tensor:
-        states, actions, returns, masks = batch
+        states, actions, returns, masks, _ = batch
         returns = returns.unsqueeze(-1) if returns.ndim == 1 else returns
         pred = self.model(states)
         loss = F.mse_loss(pred, returns)
@@ -117,7 +117,7 @@ class ReturnModelModule(L.LightningModule):
         return loss
 
     def validation_step(self, batch: tuple, batch_idx: int) -> None:
-        states, actions, returns, masks = batch
+        states, actions, returns, masks, _ = batch
         returns = returns.unsqueeze(-1) if returns.ndim == 1 else returns
         pred = self.model(states)
         self._val_preds.append(pred.detach().cpu())

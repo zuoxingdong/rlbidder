@@ -44,9 +44,9 @@ class ModelConfig:
     action_dim: int = 1
     seq_len: int = 20
     episode_len: int = NUM_TICKS
-    embedding_dim: int = 512
-    intermediate_size: int = 2048  # standard 4x embedding_dim FFN ratio
-    num_layers: int = 6
+    embedding_dim: int = 128
+    intermediate_size: int = 512  # 4x embedding_dim FFN ratio
+    num_layers: int = 7
     num_heads: int = 8
     lr: float = 1e-4
     weight_decay: float = 0.01  # standard transformer weight decay on weight matrices
@@ -55,7 +55,7 @@ class ModelConfig:
     lr_constant_steps: int = 180_000
     lr_min: float = 1e-8
     rtg_scale: float = 45.0  # score-to-go P90 (dense rewards); target_rtg=2.0 → raw target ≈ max score
-    target_rtg: float = 2.0  # Target return-to-go for evaluation
+    target_rtg: float = 1.5  # Target return-to-go for evaluation (best from RTG sweep)
     target_entropy: float | None = -0.5  # Target entropy for SAC-style entropy regularization
     alpha_init_value: float = 0.1  # start small so BC dominates early; alpha adapts via SAC update
     actor_grad_clip_norm: float = 10.0

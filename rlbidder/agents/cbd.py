@@ -24,7 +24,7 @@ from rlbidder.agents.get_baseline_agent_configs import get_baseline_agent_config
 from rlbidder.constants import DEFAULT_SEED, NUM_TICKS
 from rlbidder.evaluation import summarize_agent_scores
 from rlbidder.models.diffusion import CBDConfig, CBDDiffuser
-from rlbidder.models.optim import fix_global_step_for_multi_optimizers
+from rlbidder.models.optim import clip_grad_norm_fast, fix_global_step_for_multi_optimizers, get_decay_and_no_decay_params
 from rlbidder.models.transformers import DTInferenceBuffer
 from rlbidder.state_universe.specs import get_state_spec
 from rlbidder.state_universe.universe import StateUniverse
@@ -62,6 +62,7 @@ class CBDModel(L.LightningModule):
         embedding_dim: int = 128,
         condition_dropout: float = 0.25,
         lr: float = 1e-4,
+        weight_decay: float = 0.0,
         num_inference_steps: int = 10,
         fm_beta_alpha: float = 1.5,
         target_return: float = 1.0,
@@ -75,7 +76,7 @@ class CBDModel(L.LightningModule):
         return_model_dir: str | None = None,
         return_model_checkpoint_file: str = "best.ckpt",
         val_use_aligner: bool = False,
-        idm_grad_clip_norm: float | None = 1.0,
+        grad_clip_norm: float | None = 1.0,
     ) -> None:
         super().__init__()
         spec = get_state_spec(state_spec_name)
@@ -113,29 +114,46 @@ class CBDModel(L.LightningModule):
 
     def configure_optimizers(self):
         """Configure separate optimizers for UNet and IDM."""
+        unet_decay, unet_no_decay = get_decay_and_no_decay_params(self.diffuser.unet)
         opt_unet = optim.AdamW(
-            self.diffuser.unet.parameters(),
+            [
+                {"params": unet_decay, "weight_decay": self.hparams.weight_decay},
+                {"params": unet_no_decay, "weight_decay": 0.0},
+            ],
             lr=self.hparams.lr,
             betas=(0.9, 0.995),
             weight_decay=0.0,
             fused=True,
         )
+        idm_decay, idm_no_decay = get_decay_and_no_decay_params(self.diffuser.idm)
         opt_idm = optim.AdamW(
-            list(self.diffuser.idm.parameters()) + list(self.diffuser.idm_alpha.parameters()),
+            [
+                {"params": idm_decay, "weight_decay": self.hparams.weight_decay},
+                {"params": idm_no_decay, "weight_decay": 0.0},
+            ],
             lr=self.hparams.lr,
-            betas=(0.9, 0.999),
+            betas=(0.9, 0.995),
+            weight_decay=0.0,
+            fused=True,
+        )
+        # Alpha (entropy temperature) gets its own optimizer — no weight decay,
+        # no shared momentum state with IDM weights.
+        opt_alpha = optim.AdamW(
+            self.diffuser.idm_alpha.parameters(),
+            lr=self.hparams.lr,
+            betas=(0.9, 0.995),
             weight_decay=0.0,
             fused=True,
         )
 
-        return ({"optimizer": opt_unet}, {"optimizer": opt_idm})
+        return ({"optimizer": opt_unet}, {"optimizer": opt_idm}, {"optimizer": opt_alpha})
 
     def training_step(self, batch: tuple[torch.Tensor, ...], batch_idx: int) -> None:
         """Training step for CBD-Completer."""
-        opt_unet, opt_idm = self.optimizers()
-        fix_global_step_for_multi_optimizers(self.trainer, opt_idm)
+        opt_unet, opt_idm, opt_alpha = self.optimizers()
+        fix_global_step_for_multi_optimizers(self.trainer, opt_idm, opt_alpha)
 
-        states, actions, returns_scalar, mask = batch
+        states, actions, returns_scalar, mask, score_rtgs = batch
 
         # Ensure returns has shape (B, 1)
         if returns_scalar.ndim == 1:
@@ -144,6 +162,7 @@ class CBDModel(L.LightningModule):
         # Zero gradients
         opt_unet.zero_grad(set_to_none=True)
         opt_idm.zero_grad(set_to_none=True)
+        opt_alpha.zero_grad(set_to_none=True)
 
         # Compute loss
         loss, info = self.diffuser.compute_loss(
@@ -156,15 +175,21 @@ class CBDModel(L.LightningModule):
         # Backward pass
         self.manual_backward(loss)
 
-        # Clip IDM gradients (NLL can spike; diffusion loss is naturally smooth)
-        if self.hparams.idm_grad_clip_norm is not None:
-            torch.nn.utils.clip_grad_norm_(
-                self.diffuser.idm.parameters(), max_norm=self.hparams.idm_grad_clip_norm,
+        # Clip UNet and IDM gradients separately
+        if self.hparams.grad_clip_norm is not None:
+            clip_grad_norm_fast(
+                self.diffuser.unet.parameters(),
+                max_norm=self.hparams.grad_clip_norm,
+            )
+            clip_grad_norm_fast(
+                self.diffuser.idm.parameters(),
+                max_norm=self.hparams.grad_clip_norm,
             )
 
         # Optimizer steps
         opt_unet.step()
         opt_idm.step()
+        opt_alpha.step()
 
         # Logging
         with torch.no_grad():
@@ -482,12 +507,12 @@ class CBDBiddingAgent(BaseBiddingAgent):
 
         self.buffer.append(
             state_t=raw_states,
-            rtg_t=np.zeros(self.num_advertisers, dtype=np.float32),  # unused by CBD predict
+            rtg_t=np.zeros(self.num_advertisers, dtype=np.float32),
             t_t=timeStepIndex,
             action_prev=self.last_action if timeStepIndex > 0 else None,
         )
 
-        seq_states, seq_actions, seq_rtgs, seq_timesteps, seq_mask = self.buffer.pack()
+        seq_states, _, _, _, seq_mask = self.buffer.pack()
         curr_pointer = min(len(self.buffer) - 1, self.model.hparams.seq_len - 1)
 
         alpha = self.model.predict(

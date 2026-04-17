@@ -1,9 +1,13 @@
+import logging
+
 import numpy as np
 from tqdm import tqdm
 from torch.utils.data import Dataset
 
 from rlbidder.state_universe.config import DEFAULT_CONFIG
 from rlbidder.state_universe.specs import get_state_spec
+
+logger = logging.getLogger(__name__)
 
 
 def right_zero_pad(arr: np.ndarray, pad_to: int) -> np.ndarray:
@@ -127,14 +131,47 @@ class DDDataset(Dataset):
         # https://github.com/kzl/decision-transformer/blob/e2d82e68f330c00f763507b3b01d774740bee53f/gym/experiment.py#L116 # noqa
         self.sample_prob = self.traj_lens / self.traj_lens.sum()
 
+        # Score RTGs: per-timestep score-to-go (same computation as TrajDataset)
+        self.score_rtgs = self._compute_score_rtgs(data)
+
+    @staticmethod
+    def _compute_score_rtgs(data) -> np.ndarray:
+        """Episode score-to-go: r_t = S_T - S_{t-1} where S_t = P_t * R_t.
+
+        P_t = running CPA compliance penalty at step t.
+        R_t = cumulative raw reward from step 0 to t.
+        """
+        raw_rewards = data["rewards_raw"]
+        penalties = data["penalties"]
+        seq_len = data["traj_lens"].max()
+        n_traj = len(raw_rewards)
+
+        score_rtgs = np.zeros((n_traj, int(seq_len)), dtype=np.float32)
+        max_scores = np.empty(n_traj, dtype=np.float32)
+        for i, (rewards, pens) in enumerate(zip(raw_rewards, penalties)):
+            R_t = np.cumsum(rewards)
+            S_t = pens * R_t
+            S_prev = np.concatenate([[0.0], S_t[:-1]])
+            rtg = (S_t[-1] - S_prev).astype(np.float32)
+            score_rtgs[i, :len(rtg)] = rtg
+            max_scores[i] = rtg[0]
+
+        logger.info(
+            "Score RTG (suggested rtg_scale) P90: %.4f, P99: %.4f",
+            float(np.percentile(max_scores, 90)),
+            float(np.percentile(max_scores, 99)),
+        )
+        return score_rtgs
+
     def __len__(self) -> int:
         # Sample by trajectory, like DT dataset
         return len(self.traj_lens)
 
-    def __getitem__(self, traj_idx) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def __getitem__(self, traj_idx) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         idx = traj_idx
-        s = self.states[idx].astype(np.float32)          # (B,L,S)
-        a = self.actions[idx].astype(np.float32)         # (B,L,1)
-        mask = self.masks[idx].astype(bool)              # (B,L)
-        ret = self.returns_norm[idx].astype(np.float32)  # (B,)
-        return s, a, ret, mask
+        s = self.states[idx].astype(np.float32)              # (L, S)
+        a = self.actions[idx].astype(np.float32)             # (L, 1)
+        mask = self.masks[idx].astype(bool)                  # (L,)
+        ret = self.returns_norm[idx].astype(np.float32)      # scalar
+        srtg = self.score_rtgs[idx].astype(np.float32)       # (L,)
+        return s, a, ret, mask, srtg

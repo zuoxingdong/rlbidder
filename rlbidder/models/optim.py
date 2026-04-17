@@ -195,13 +195,10 @@ def clip_grad_norm_fast(
 def get_decay_and_no_decay_params(
     module: nn.Module, *more_modules: nn.Module,
 ) -> tuple[list[torch.nn.Parameter], list[torch.nn.Parameter]]:
-    """
-    Split parameters of one or multiple modules into two groups: decay and no-decay.
+    """Split parameters into decay and no-decay groups.
 
-    Common practice to exclude from weight decay:
-        * Bias terms (name endswith "bias")
-        * Parameters with ndim <= 1 (e.g., LayerNorm/RMSNorm/BatchNorm weights, scalar params)
-        * Any parameter whose name contains "norm" or "embedding"
+    No-decay: ``param.ndim <= 1`` (norms, biases, scalars).
+    Decay: everything else (Linear, Conv1d, Embedding, etc.).
 
     Args:
         module: First nn.Module.
@@ -210,28 +207,17 @@ def get_decay_and_no_decay_params(
     Returns:
         (decay_params, no_decay_params): Two lists of Parameters without duplicates.
     """
-    # Normalize to iterable of modules
-    module_iter: Iterable[nn.Module] = itertools.chain((module,), more_modules)
-
     decay_params: list[torch.nn.Parameter] = []
     no_decay_params: list[torch.nn.Parameter] = []
-    seen_param_ids: set[int] = set()
+    seen: set[int] = set()
 
-    for module in module_iter:
-        for name, param in module.named_parameters(recurse=True):
-            if not param.requires_grad:
-                continue
+    for mod in itertools.chain((module,), more_modules):
+        for param in mod.parameters():
             pid = id(param)
-            if pid in seen_param_ids:
+            if not param.requires_grad or pid in seen:
                 continue
-            seen_param_ids.add(pid)
-
-            name_lower = name.lower()
-            is_bias = name_lower.endswith("bias")
-            is_one_dim = (param.ndim <= 1)
-            is_norm_or_embed = ("norm" in name_lower) or ("embedding" in name_lower)
-
-            if is_bias or is_one_dim or is_norm_or_embed:
+            seen.add(pid)
+            if param.ndim <= 1:
                 no_decay_params.append(param)
             else:
                 decay_params.append(param)

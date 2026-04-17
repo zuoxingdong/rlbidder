@@ -60,18 +60,19 @@ class ModelConfig:
     embedding_dim: int = 256
     condition_dropout: float = 0.25  # Returns conditioning dropout (training only)
     lr: float = 7.154e-5
-    num_inference_steps: int = 10
+    weight_decay: float = 1e-4       # AdamW weight decay for UNet and IDM (not applied to alpha)
+    num_inference_steps: int = 40
     fm_beta_alpha: float = 1.5      # Beta(alpha, 1) for FM timestep sampling
-    target_return: float = 1.0
+    target_return: float = 1.09
     target_entropy: float = -0.7    # IDM entropy target (matches natural equilibrium)
     alpha_init_value: float = 0.1    # Initial IDM entropy temperature (low to avoid std explosion)
     idm_bc_alpha: float = 2.0       # NLL weight vs entropy (must dominate alpha_init)
     w_idm: float = 0.5             # IDM loss weight (diffusion loss fixed at 1.0)
     idm_hidden_dim: int = 512      # Hidden dimension for inverse dynamics MLP
-    idm_std_softplus_bias: float = 0.258  # Scaled action std from scale_transitions.py
-    aligner_lambda: float = 0.1    # Gradient step size for the Aligner at inference (Eq. 14)
-    val_use_aligner: bool = False  # Whether to use the Aligner during validation
-    idm_grad_clip_norm: float | None = 1.0  # Max gradient norm for IDM params (None to disable)
+    idm_std_softplus_bias: float = 1.38   # Match other agents; alpha auto-tunes entropy
+    aligner_lambda: float = 0.0001  # Gradient step size for the Aligner at inference (Eq. 14)
+    val_use_aligner: bool = False   # Whether to use the Aligner during validation
+    grad_clip_norm: float | None = 1.0  # Max gradient norm for UNet and IDM params (None to disable)
     val_metric: str = "mean_score"
 
 
@@ -148,6 +149,7 @@ def main(cfg: Config = Config()) -> None:
         embedding_dim=cfg.model_cfg.embedding_dim,
         condition_dropout=cfg.model_cfg.condition_dropout,
         lr=cfg.model_cfg.lr,
+        weight_decay=cfg.model_cfg.weight_decay,
         num_inference_steps=cfg.model_cfg.num_inference_steps,
         fm_beta_alpha=cfg.model_cfg.fm_beta_alpha,
         target_return=cfg.model_cfg.target_return,
@@ -161,7 +163,7 @@ def main(cfg: Config = Config()) -> None:
         return_model_dir=cfg.train_cfg.return_model_dir,
         return_model_checkpoint_file=cfg.train_cfg.return_model_checkpoint_file,
         val_use_aligner=cfg.model_cfg.val_use_aligner,
-        idm_grad_clip_norm=cfg.model_cfg.idm_grad_clip_norm,
+        grad_clip_norm=cfg.model_cfg.grad_clip_norm,
     )
 
     checkpoint_callback = ModelCheckpoint(

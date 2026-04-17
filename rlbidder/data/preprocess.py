@@ -872,7 +872,7 @@ def build_dt_trajectory_dataset(
 
     states, actions, rewards_sparse, rewards, rewards_rtg, dones, traj_lens, penalties, cpa_compliance_ratios, costs = (
         lf.sort(campaign_keys + [TIME_STEP_COL])
-        .group_by(campaign_keys)
+        .group_by(campaign_keys, maintain_order=True)
         .agg(agg_exprs)
         .select(select_cols)
         .collect()

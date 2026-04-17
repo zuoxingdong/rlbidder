@@ -113,8 +113,8 @@ class InverseDynamicsModel(nn.Module):
         self,
         trajectories: torch.Tensor,
         actions: torch.Tensor,
-        mask: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute stochastic IDM loss on trajectory batch.
 
         For each valid timestep t, extract [s_{t-2}, s_{t-1}, s_t, s_{t+1}] and
