@@ -17,6 +17,7 @@ class BuildConfig:
     reward_type: str = "reward_dense"  # {"reward_sparse", "reward_dense"}
     use_scaled_reward: bool = True
     beta: float = 2.0
+    pacing_beta: float = 0.0
 
 
 @dataclass
@@ -59,6 +60,7 @@ def main(cfg: Config = Config()) -> None:
         reward_type=cfg.build.reward_type,
         use_scaled_reward=cfg.build.use_scaled_reward,
         beta=cfg.build.beta,
+        pacing_beta=cfg.build.pacing_beta,
     )
     
     if output_path.exists():

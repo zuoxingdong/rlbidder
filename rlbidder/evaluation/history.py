@@ -1,8 +1,18 @@
+from __future__ import annotations
+
 from typing import Self
 
 import numpy as np
 import polars as pl
 from tqdm import tqdm
+
+from rlbidder.state_universe.builder import compute_state_features_numpy
+from rlbidder.state_universe.config import (
+    DEFAULT_CONFIG,
+    LOG_EPS,
+    StateFeatureBuilderConfig,
+    StateUniverseConfig,
+)
 
 
 class StepwiseAuctionHistory(object):
@@ -45,6 +55,7 @@ class StepwiseAuctionHistory(object):
         self.sum_win_status = np.zeros((num_steps, num_advertisers))
         self.sum_costs = np.zeros((num_steps, num_advertisers))
         self.sum_conversions = np.zeros((num_steps, num_advertisers))
+        self.sum_pvalues = np.zeros((num_steps, num_advertisers))
         
         # Optional meta information
         self.agent_names = np.empty(num_advertisers, dtype=np.dtypes.StringDType)
@@ -205,62 +216,66 @@ class StepwiseAuctionHistory(object):
         self.sum_win_status[step_index] = np.sum(win_status, axis=0)
         self.sum_costs[step_index] = np.sum(costs, axis=0)
         self.sum_conversions[step_index] = np.sum(conversions, axis=0)
+        self.sum_pvalues[step_index] = np.sum(pValues * win_status, axis=0)
 
         # Increment steps added
         self.steps_added += 1
 
-    def get_state_features(self) -> np.ndarray:
+    def get_state_features(
+        self,
+        config: StateUniverseConfig | None = None,
+    ) -> np.ndarray:
+        """Compute history features for all advertisers.
+
+        Returns ``(num_advertisers, history_dim)`` array with columns
+        matching ``config.history_columns`` (excludes context features).
+        For the default 27-dim config, ``history_dim=24``.
+
+        ``current`` columns (``pvalue_current``, ``volume_current``) are
+        filled with the latest historical value.  The eval loop
+        (``extract_state_features``) overrides them with current-tick data.
         """
-        Compute and return state features for all advertisers.
+        cfg = config or DEFAULT_CONFIG
+        if self.steps_added == 0:
+            return np.zeros((self.num_advertisers, cfg.history_dimension))
 
-        Returns:
-            np.ndarray: State features of shape (num_advertisers, 13).
+        T = self.steps_added
+        A = self.num_advertisers
 
-        Raises:
-            ValueError: If no steps have been added to the history.
-        """
-        state = np.zeros((self.num_advertisers, 13))
+        # Append a dummy row so we have T+1 ticks.  The ops apply shift(1),
+        # so extracting at tick_index=T gives us the expanding/rolling
+        # aggregates that *include* all T pushed ticks — matching the old
+        # ``np.mean(data[0:T])`` semantics exactly.
+        def _pad(arr: np.ndarray) -> np.ndarray:
+            return np.concatenate([arr, np.zeros((1, A))], axis=0)
 
-        if self.steps_added > 0:
-            # Create a slice object for all proceeding steps
-            all_steps = slice(0, self.steps_added)
-            # Create a slice object for the last 3 steps
-            last3 = slice(max(0, self.steps_added - 3), self.steps_added)
-            
-            # avg_bid_all
-            state[:, 0] = np.mean(self.avg_bids[all_steps], axis=0)
-            # avg_bid_last_3
-            state[:, 1] = np.mean(self.avg_bids[last3], axis=0)
-            # avg_leastWinningCost_all
-            state[:, 2] = np.mean(self.avg_leastWinningCosts[all_steps], axis=0)
-            # avg_pValue_all
-            state[:, 3] = np.mean(self.pValues[all_steps], axis=0)
-            # avg_conversionAction_all
-            state[:, 4] = np.mean(self.avg_conversions[all_steps], axis=0)
-            # avg_xi_all
-            state[:, 5] = np.mean(self.avg_win_status[all_steps], axis=0)
-            # avg_leastWinningCost_last_3
-            state[:, 6] = np.mean(self.avg_leastWinningCosts[last3], axis=0)
-            # avg_pValue_last_3
-            state[:, 7] = np.mean(self.pValues[last3], axis=0)
-            # avg_conversionAction_last_3
-            state[:, 8] = np.mean(self.avg_conversions[last3], axis=0)
-            # avg_xi_last_3
-            state[:, 9] = np.mean(self.avg_win_status[last3], axis=0)
-            # last_3_timeStepIndexs_volume
-            state[:, 10] = np.sum(self.volumes[last3], axis=0)
-            # historical_volume
-            state[:, 11] = np.sum(self.volumes[all_steps], axis=0)
-            # CPA compliance ratio = CPAConstraint / ecpa, with safe division
-            ecpa = np.nan_to_num(self.compute_realized_cpa(), nan=0.0, posinf=0.0, neginf=0.0)
-            with np.errstate(divide='ignore', invalid='ignore'):
-                state[:, 12] = np.divide(
-                    self.agent_cpas, 
-                    ecpa, 
-                    out=np.zeros_like(ecpa, dtype=float), 
-                    where=(ecpa > 0)
-                )
-        return state
+        vol_2d = np.broadcast_to(
+            self.volumes[:T, np.newaxis], (T, A),
+        ).copy()
+
+        raw_by_base: dict[str, np.ndarray] = {
+            "bid": _pad(self.avg_bids[:T]),
+            "leastWinningCost": _pad(self.avg_leastWinningCosts[:T]),
+            "pvalue": _pad(self.pValues[:T]),
+            "conv_action": _pad(self.avg_conversions[:T]),
+            "xi": _pad(self.avg_win_status[:T]),
+            "volume": _pad(vol_2d),
+        }
+
+        builder_cfg = StateFeatureBuilderConfig(
+            group_cols=(),
+            order_col="tick",
+            log_eps=LOG_EPS,
+            ema_alpha=cfg.ema_alpha,
+            base_to_raw_col={bf.name: bf.name for bf in cfg.base_features},
+        )
+
+        return compute_state_features_numpy(
+            raw_by_base,
+            cfg=builder_cfg,
+            tick_index=T,  # extract at T (the dummy row), shift(1) yields aggregates through T-1
+            config=cfg,
+        )
 
     def get_total_conversions(self) -> np.ndarray:
         """
@@ -300,23 +315,25 @@ class StepwiseAuctionHistory(object):
         self,
         adv_indices: np.ndarray | list[int] | slice,
         penalty_power: float = 2.0,
+        reward_type: str = "sparse",  # "sparse" | "dense"
     ) -> tuple[np.ndarray, np.ndarray]:
         """
-        Compute per-step CPA compliance penalties and per-step conversions for the specified advertisers.
+        Compute per-step CPA compliance penalties and per-step reward signal for the specified advertisers.
 
         Semantics:
-        - conversions_step = self.sum_conversions per step
         - eCPA(t) = costs_cum(t) / conversions_cum(t)
         - compliance_ratio(t) = agent_cpa / eCPA(t), defaulting to 1 where conversions_cum == 0
         - penalty(t) = clip(compliance_ratio(t), 0, 1) ** penalty_power
+        - reward_step = sum_conversions if reward_type="sparse", else sum_pvalues
 
         Args:
             adv_indices: Indices selecting advertisers (list/ndarray/slice).
             penalty_power: Exponent applied to the clipped compliance ratio.
+            reward_type: "sparse" uses sum_conversions; "dense" uses sum_pvalues.
 
         Returns:
             penalties: shape [T, A]
-            conversions_step: shape [T, A]
+            reward_step: shape [T, A]
 
         Raises:
             ValueError: If no steps have been added to the history.
@@ -337,7 +354,13 @@ class StepwiseAuctionHistory(object):
             )
 
         penalties = np.clip(cpa_compliance_ratios, 0.0, 1.0) ** penalty_power
-        return penalties, conversions_step
+
+        if reward_type == "sparse":
+            reward_step = conversions_step
+        else:  # "dense"
+            reward_step = self.sum_pvalues[:T, adv_indices]
+
+        return penalties, reward_step
 
     def __len__(self) -> int:
         """
@@ -357,3 +380,30 @@ class StepwiseAuctionHistory(object):
             f"num_advertisers={self.num_advertisers}, "
             f")"
         )
+
+
+def compute_terminal_pacing_penalty(
+    budget_spent_ratio: np.ndarray,
+    timeleft_at_terminal: np.ndarray | float,
+    penalty_alpha: float = 2.0,
+) -> np.ndarray:
+    """Symmetric power-law terminal pacing penalty: ``(1 - gap)^alpha``.
+
+    Penalizes both early budget exhaustion (overspend) and underspending
+    symmetrically based on the absolute gap between remaining budget
+    fraction and remaining time fraction at trajectory end.
+
+    Args:
+        budget_spent_ratio: Per-advertiser total_spent / budget, shape ``[A]``.
+        timeleft_at_terminal: Per-advertiser time-left fraction at the moment
+            the trajectory effectively ended (0.0 if time ran out, >0 if budget
+            was exhausted early).  Scalar or shape ``[A]``.
+        penalty_alpha: Power-law exponent.  Higher values penalize small
+            pacing gaps more aggressively.
+
+    Returns:
+        penalty: shape ``[A]``, in [0, 1].  1.0 = perfect pacing.
+    """
+    bgtleft = np.clip(1.0 - np.asarray(budget_spent_ratio, dtype=float), 0.0, 1.0)
+    gap = np.clip(np.abs(bgtleft - np.asarray(timeleft_at_terminal, dtype=float)), 0.0, 1.0)
+    return (1.0 - gap) ** penalty_alpha

@@ -32,7 +32,7 @@ for research and production.</strong></p>
 
 `rlbidder` is a comprehensive toolkit for training and deploying reinforcement learning agents in online advertising auctions. Built for both **industrial scale** and **research agility**, it provides:
 
-- **Complete offline RL pipeline**: Rust-powered data processing (Polars) → SOTA algorithms (IQL, CQL, DT, GAVE) → parallel evaluation
+- **Complete offline RL pipeline**: Rust-powered data processing (Polars) → SOTA algorithms (IQL, CQL, DT, GAVE, GAS, QGA, CBD) → parallel evaluation
 - **Modern ML infrastructure**: PyTorch Lightning multi-GPU training, experiment tracking, automated reproducibility
 - **Production insights**: Interactive dashboards for campaign monitoring, market analytics, and agent behavior analysis
 - **Research rigor**: Statistically robust benchmarking with RLiable metrics, tuned control baselines, and round-robin evaluation
@@ -43,7 +43,7 @@ Whether you're deploying bidding systems at scale or researching novel RL method
 
 ## 🎯 Who Should Use rlbidder?
 
-**Researchers** looking to experiment with SOTA offline RL algorithms (IQL, CQL, DT, GAVE, GAS) on realistic auction data with rigorous benchmarking.
+**Researchers** looking to experiment with SOTA offline RL algorithms (IQL, CQL, DT, GAVE, GAS, QGA, CBD) on realistic auction data with rigorous benchmarking.
 
 **AdTech Practitioners** comparing RL agents against classic baselines (PID, BudgetPacer) before production deployment.
 
@@ -60,10 +60,11 @@ Whether you're deploying bidding systems at scale or researching novel RL method
 - **Feature engineering**: Drop-in scikit-learn-style transformers (Symlog, Winsorizer, ReturnScaledReward) for states, actions, and rewards
 
 ### **State-of-the-Art RL Algorithms**
-- **Comprehensive baselines**: Classic control (Heuristic, BudgetPacer, PID) and learning-based methods (BC, CQL, IQL, DT, GAVE, GAS)
+- **Comprehensive baselines**: Classic control (BudgetPacer, PID) and learning-based methods (BC, CQL, IQL, DT, GAVE, GAS, QGA, CBD)
 - **HL-Gauss Distributional RL**: Smooth Gaussian-based distributional Q-learning for improved uncertainty quantification, advancing beyond standard categorical approaches
 - **Efficient ensemble critics**: Leverage `torch.vmap` for vectorized ensemble operations—much faster than traditional loop-based implementations
 - **Numerically stable stochastic policies**: DreamerV3-style `SigmoidRangeStd` and TorchRL-style `BiasedSoftplus` to avoid numerical instabilities from exp/log operations
+- **Diffusion-based bidding (CBD)**: Causal auto-Bidding via Diffusion with Flow Matching scheduler and 1D UNet architecture for generative action modeling
 
 ### **Modern Transformer Stack (LLM-Grade)**
 - **FlashAttention (SDPA)**: Uses latest PyTorch scaled dot-product attention API for accelerated training
@@ -83,7 +84,7 @@ Whether you're deploying bidding systems at scale or researching novel RL method
 - **Modular design**: Enables both production readiness and rapid prototyping
 - **PyTorch Lightning**: Reduce boilerplate code, automatic mixed precision, gradient accumulation
 - **Draccus configuration**: Type-safe dataclass-to-CLI with hierarchical configs, dot-notation overrides, and zero boilerplate
-- **Local experiment tracking**: AIM for experiment management without external cloud dependencies
+- **Local experiment tracking**: Trackio for experiment management without external cloud dependencies
 
 ### **Comparison with AuctionNet**
 
@@ -97,6 +98,7 @@ Whether you're deploying bidding systems at scale or researching novel RL method
 | **Positional Encoding** | Learned | **RoPE** ✨ |
 | **Policy Stability** | exp(log_std) | **SigmoidRangeStd/BiasedSoftplus** ✨ |
 | **Parallel Evaluation** | ❌ | **ProcessPool + Round-robin** ✨ |
+| **Diffusion Models** | ❌ | **Flow Matching + UNet1D** ✨ |
 | **Visualization** | ❌ | **Production Dashboards** ✨ |
 
 ---
@@ -104,6 +106,38 @@ Whether you're deploying bidding systems at scale or researching novel RL method
 ## 📊 Benchmarking Results
 
 We evaluate all agents using rigorous statistical methods across multiple delivery periods with round-robin testing and multi-seed evaluation. The evaluation protocol follows RLiable best practices for statistically reliable algorithm comparison.
+
+### Mean Returns (per delivery period)
+
+| Agent | P14 | P15 | P16 | P17 | P18 | P19 | P20 | Avg |
+|-------|-----|-----|-----|-----|-----|-----|-----|-----|
+| **CBD** | 40.65 | 38.97 | 38.53 | **41.15** | 39.38 | **43.60** | 39.33 | **40.23** |
+| IQL | **41.96** | 39.35 | **38.65** | 40.33 | 39.60 | 41.48 | **39.38** | 40.11 |
+| CQL | 40.46 | 39.58 | 38.61 | 38.60 | **40.28** | 41.18 | 39.20 | 39.70 |
+| QGA | 39.39 | **39.66** | 37.42 | 38.58 | 38.65 | 40.97 | 39.19 | 39.12 |
+| GAS | 39.08 | 39.17 | 36.92 | 38.45 | 38.73 | 41.19 | 39.10 | 38.95 |
+| BC | 37.37 | 36.22 | 36.11 | 36.54 | 38.53 | 40.49 | 36.62 | 37.41 |
+| DT | 36.15 | 33.76 | 34.60 | 35.48 | 33.86 | 39.42 | 34.07 | 35.33 |
+| PIDBudgetPacer | 34.37 | 34.35 | 33.92 | 34.33 | 33.39 | 37.55 | 34.26 | 34.59 |
+| FTRL | 33.99 | 34.76 | 32.74 | 35.04 | 33.36 | 38.51 | 33.15 | 34.51 |
+| BudgetPacer | 32.88 | 34.56 | 34.00 | 35.24 | 32.49 | 35.68 | 33.89 | 34.10 |
+| ValueScaledCPA | 30.35 | 30.00 | 30.58 | 30.05 | 28.20 | 33.62 | 28.86 | 30.24 |
+
+### Mean Score (per delivery period)
+
+| Agent | P14 | P15 | P16 | P17 | P18 | P19 | P20 | Avg |
+|-------|-----|-----|-----|-----|-----|-----|-----|-----|
+| **CBD** | 35.44 | 33.48 | **33.21** | **35.99** | 34.28 | **39.81** | **33.88** | **35.16** |
+| IQL | **37.10** | 33.87 | 32.77 | 34.48 | 33.91 | 36.46 | 33.22 | 34.54 |
+| QGA | 35.47 | **35.21** | 32.36 | 33.45 | 34.45 | 36.86 | **33.88** | 34.52 |
+| GAS | 34.60 | 34.70 | 32.47 | 33.71 | 33.54 | 36.75 | 33.63 | 34.20 |
+| CQL | 35.09 | 34.12 | 33.16 | 32.68 | **34.77** | 36.20 | 33.06 | 34.15 |
+| DT | 33.49 | 32.01 | 31.98 | 32.76 | 31.72 | 37.16 | 31.49 | 32.95 |
+| BC | 32.83 | 32.32 | 31.68 | 31.57 | 33.33 | 36.01 | 32.36 | 32.87 |
+| FTRL | 30.13 | 32.22 | 29.78 | 31.97 | 30.33 | 35.33 | 30.10 | 31.41 |
+| PIDBudgetPacer | 29.12 | 30.51 | 30.05 | 30.15 | 28.93 | 33.39 | 29.57 | 30.24 |
+| ValueScaledCPA | 28.56 | 28.29 | 28.61 | 28.11 | 26.32 | 31.27 | 27.05 | 28.32 |
+| BudgetPacer | 26.23 | 27.86 | 27.53 | 28.82 | 25.83 | 29.53 | 27.62 | 27.63 |
 
 <table>
   <tr>
@@ -192,8 +226,12 @@ python scripts/convert_csv_to_parquet.py --raw_data_dir=data/raw
 # Build evaluation-period parquet files
 python scripts/build_eval_dataset.py --data_dir=data
 
-# Create training transitions (trajectory format for offline RL)
+# Create training transitions (choose ONE of the two modes below)
+# Option A – directly from raw trajectory (pre-aggregated state)
 python scripts/build_transition_dataset.py --data_dir=data --mode=trajectory
+# Option B – from recovered tick-level data (recommended, extensible)
+python scripts/recover_tick_features.py --data_dir=data
+python scripts/build_transition_dataset.py --data_dir=data --mode=recovered_tick
 
 # Fit scalers for state, action, and reward normalization
 python scripts/scale_transitions.py --data_dir=data --output_dir=scaled_transitions
@@ -216,7 +254,7 @@ python examples/train_iql.py \
   --model_cfg.lr_critic 3e-4 \
   --model_cfg.num_q_models 5 \
   --model_cfg.bc_alpha 0.01 \
-  --train_cfg.enable_aim_logger=False
+  --train_cfg.enable_trackio_logger=False
 
 # Train DT (Decision Transformer) - sequence modeling for RL
 python examples/train_dt.py \
@@ -225,27 +263,21 @@ python examples/train_dt.py \
   --model_cfg.lr 1e-4 \
   --model_cfg.rtg_scale 98 \
   --model_cfg.target_rtg 2.0 \
-  --train_cfg.enable_aim_logger=False
+  --train_cfg.enable_trackio_logger=False
 ```
 
 **What you'll have:** Trained model checkpoints in `examples/checkpoints/` with scalers and hyperparameters.
 
 **💡 Configuration powered by draccus:** All training scripts use type-safe dataclass configs with automatic CLI generation. Override any nested config with dot-notation (e.g., `--model_cfg.lr 1e-4`) or pass config files directly.
 
-**💡 Track experiments with Aim:** All training scripts automatically log metrics, hyperparameters, and model artifacts to Aim (a local experiment tracker). 
-To use Aim, first initialize your project with:
+**💡 Track experiments with Trackio:** All training scripts automatically log metrics, hyperparameters, and model artifacts to Trackio (a local experiment tracker). 
+Launch the Trackio dashboard to visualize training progress:
 
 ```bash
-aim init
+trackio show
 ```
 
-Then launch the Aim UI to visualize training progress:
-
-```bash
-aim up --port 43800
-```
-
-Then open `http://localhost:43800` in your browser to explore training curves, compare runs, and analyze hyperparameter configurations.
+Then open the displayed URL in your browser to explore training curves, compare runs, and analyze hyperparameter configurations.
 
 #### Step 3: Evaluate in Simulated Auctions
 
@@ -265,6 +297,8 @@ python examples/evaluate_agents.py \
 
 **What you'll have:** Evaluation reports, campaign summaries, and auction histories in `examples/eval/` ready for visualization.
 
+**Batch evaluation:** To evaluate multiple agents in one run, use `examples/evaluate_all_agents.py` (edit the `AGENT_CLASSES` list in the script to select which agents to run).
+
 **Next steps:** Generate dashboards with `examples/performance_visualization.ipynb` or explore the evaluation results with Polars DataFrames.
 
 ---
@@ -275,13 +309,13 @@ Each module handles a specific aspect of the RL bidding pipeline:
 
 | Module | Description | Key Classes/Functions |
 | --- | --- | --- |
-| 📚 `rlbidder.agents` | Offline RL agents and control baselines | `IQLModel`, `CQLModel`, `DTModel`, `GAVEModel`, `BudgetPacerBiddingAgent` |
-| 🔧 `rlbidder.data` | Data processing, scalers, and datasets | `OfflineDataModule`, `TrajDataset`, `SymlogTransformer`, `WinsorizerTransformer` |
-| 🏪 `rlbidder.envs` | Auction simulation and value sampling | `OnlineAuctionEnv`, `ValueSampler`, `sample_conversions` |
-| 🎯 `rlbidder.evaluation` | Multi-agent evaluation and metrics | `ParallelOnlineCampaignEvaluator`, `OnlineCampaignEvaluator` |
-| 🧠 `rlbidder.models` | Neural network building blocks | `StochasticActor`, `EnsembledQNetwork`, `NormalHead`, `HLGaussLoss` |
-| 📊 `rlbidder.viz` | Interactive dashboards and analytics | `create_campaign_dashboard`, `create_market_dashboard`, `plot_rliable_metrics` |
-| 🛠️ `rlbidder.utils` | Utilities and helpers | `set_seed`, `log_distribution`, `regression_report` |
+| 📚 `rlbidder.agents` | Offline RL agents and control baselines | `IQLModel`, `CQLModel`, `DTModel`, `GAVEModel`, `GASModel`, `QGAModel`, `CBDModel`, `BudgetPacerBiddingAgent` |
+| 🔧 `rlbidder.data` | Data processing, scalers, and datasets | `OfflineDataModule`, `OfflineDTDataModule`, `OfflineDDDataModule`, `TrajDataset`, `SymlogTransformer`, `WinsorizerTransformer` |
+| 🏪 `rlbidder.envs` | Auction simulation and value sampling | `AuctionSimulator`, `ValueSampler`, `sample_pValues_and_conversions_scipy` |
+| 🎯 `rlbidder.evaluation` | Multi-agent evaluation and metrics | `ParallelOnlineCampaignEvaluator`, `OnlineCampaignEvaluator`, `OfflineCampaignEvaluator` |
+| 🧠 `rlbidder.models` | Neural network building blocks | `StochasticActor`, `EnsembledQNetwork`, `NormalHead`, `HLGaussLoss`, `CBDDiffuser`, `FlowMatchingScheduler` |
+| 📊 `rlbidder.viz` | Interactive dashboards and analytics | `plot_campaign_simulation_metrics`, `plot_auction_market_overview`, `plot_interval_estimates` |
+| 🛠️ `rlbidder.utils` | Utilities and helpers | `generate_seeds`, `regression_report`, `_metric_to_float` |
 
 ---
 

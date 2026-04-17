@@ -1,8 +1,10 @@
 import numpy as np
 import torch
 
-from rlbidder.constants import HISTORY_FEATURE_DIM, NUM_TICKS, STATE_DIM
+from rlbidder.constants import NUM_TICKS
 from rlbidder.evaluation.history import StepwiseAuctionHistory
+from rlbidder.state_universe.config import DEFAULT_CONFIG
+from rlbidder.state_universe.universe import StateUniverse
 
 
 def masked_mean(
@@ -11,20 +13,7 @@ def masked_mean(
     dim: int | None = None,
     eps: float = 1e-4,
 ) -> torch.Tensor:
-    """
-    Compute the mean of the value tensor along the specified dimensions,
-    ignoring the dimensions where the mask is False.
-    
-    Args:
-        mask: A boolean tensor of shape (batch_size, seq_len) or (batch_size, seq_len, ...)
-        value: A tensor of shape (batch_size, seq_len, ...)
-        dim: The dimensions to reduce. If None, all dimensions are reduced.
-        eps: A small constant to avoid division by zero.
-        
-    Returns:
-        A tensor of shape (batch_size, ...) with the mean of the value tensor along the specified dimensions,
-        ignoring the dimensions where the mask is False.
-    """
+    """Compute the mean of *value* along *dim*, ignoring positions where *mask* is False."""
     mask = mask.expand(*value.shape)
     return torch.sum(mask * value, dim=dim) / (eps + torch.sum(mask, dim=dim))
 
@@ -46,81 +35,68 @@ def extract_state_features(
     remaining_budget: np.ndarray,
     auction_history: StepwiseAuctionHistory,
     pValues: np.ndarray,
+    *,
+    state_universe: StateUniverse,
     total_ticks: int = NUM_TICKS,
 ) -> np.ndarray:
     """Extract state features for bidding agents.
-    
+
+    Uses the model's StateUniverse for assembly. Pass ``model.state_universe``
+    so a single StateUniverse instance handles both assembly and processing.
+
     Args:
-        adv_indices: Indices of advertisers handled by this agent
-        timeStepIndex: Current time step index
-        budget: Initial budget for each advertiser
-        remaining_budget: Remaining budget for each advertiser
-        auction_history: Historical auction data
-        pValues: P-values matrix with shape (num_pv, num_advertisers)
-        total_ticks: Total number of time steps (default: 48)
-        
+        adv_indices: Indices of advertisers handled by this agent.
+        timeStepIndex: Current time step index.
+        budget: Initial budget for each advertiser.
+        remaining_budget: Remaining budget for each advertiser.
+        auction_history: Historical auction data.
+        pValues: P-values matrix with shape ``(num_pv, num_advertisers)``.
+        state_universe: StateUniverse for assembly (typically ``model.state_universe``).
+        total_ticks: Total number of time steps (default: 48).
+
     Returns:
-        np.ndarray: State features matrix with shape (num_advertisers, STATE_DIM)
+        State features matrix with shape ``(num_advertisers, config.dimension)``.
     """
-    # Sanity checks for input shapes and values
     if not isinstance(adv_indices, np.ndarray) or adv_indices.ndim != 1:
         raise ValueError("adv_indices must be a 1D numpy array")
-    
     if not isinstance(budget, np.ndarray) or budget.shape != adv_indices.shape:
         raise ValueError(f"budget must be a 1D numpy array with same shape as adv_indices, got {budget.shape}")
-    
     if not isinstance(remaining_budget, np.ndarray) or remaining_budget.shape != adv_indices.shape:
         raise ValueError("remaining_budget must be a 1D numpy array with same shape as adv_indices")
-    
     if not isinstance(pValues, np.ndarray) or pValues.shape[1] != len(adv_indices):
         raise ValueError("pValues must be a 2D numpy array with same number of columns as adv_indices length")
-
     if total_ticks <= 0:
         raise ValueError("total_ticks must be positive")
-    
     if timeStepIndex < 0 or timeStepIndex >= total_ticks:
         raise ValueError(f"timeStepIndex must be in range [0, {total_ticks})")
-    
-    # states has shape (num_advertisers, STATE_DIM)
-    states = np.zeros((len(adv_indices), STATE_DIM), dtype=np.float32)
-    
-    # Compute normalized time remaining
-    time_left = float(total_ticks - timeStepIndex) / total_ticks
-    # Compute budget_left as a vector for all advertisers handled by this agent
-    budget_left = np.divide(
-        remaining_budget, 
-        budget, 
-        out=np.zeros_like(remaining_budget, dtype=float), 
+
+    n = len(adv_indices)
+
+    # Context features
+    timeleft = np.full(n, float(total_ticks - 1 - timeStepIndex) / (total_ticks - 1))
+    bgtleft = np.divide(
+        remaining_budget, budget,
+        out=np.zeros_like(remaining_budget, dtype=float),
         where=(budget > 0),
     )
-    # Prepend time_left and budget_left as first two columns
-    states[:, 0] = time_left
-    states[:, 1] = budget_left
-    
-    # Prepare history features as (num_advertisers, 13)
-    history_features = auction_history.get_state_features()[adv_indices]
-    if history_features.shape != (len(adv_indices), HISTORY_FEATURE_DIM):
+
+    history_dim = DEFAULT_CONFIG.history_dimension
+    history_features = auction_history.get_state_features()[adv_indices].copy()
+
+    if history_features.shape != (n, history_dim):
         raise ValueError(
-            f"history_features must have shape ({len(adv_indices)}, {HISTORY_FEATURE_DIM}), {history_features.shape=}"
+            f"history_features must have shape ({n}, {history_dim}), "
+            f"{history_features.shape=}"
         )
-    
-    # Fill in first 10 features from history_features to states from state[:, 2]
-    # - from `avg_bid_all` to `avg_xi_last_3`
-    states[:, 2:12] = history_features[:, :10]
 
-    # Fill in avg_pvalues and timeStepIndex_volume as features 12 and 13
-    # pValues has shape (num pv, num_advertisers)
-    avg_pvalues = pValues.mean(axis=0)
-    timeStepIndex_volume = pValues.shape[0]
-    states[:, 12] = avg_pvalues
-    states[:, 13] = timeStepIndex_volume
-    
-    # Fill in the remaining features from history_features into states
-    # history_features has shape (num_advertisers, 12)
-    # We already used columns :10 for states[:, 2:12], so fill columns 10 and 11 into states[:, 14:16]
-    states[:, 14:16] = history_features[:, 10:12]
+    # Override current features with current-tick live values
+    pvalue_current_idx = DEFAULT_CONFIG.history_column_index("pvalue_current")
+    volume_current_idx = DEFAULT_CONFIG.history_column_index("volume_current")
+    history_features[:, pvalue_current_idx] = pValues.mean(axis=0)
+    history_features[:, volume_current_idx] = float(pValues.shape[0])
 
-    # Fill in the CPA compliance ratio
-    states[:, 16] = history_features[:, 12]
-
-    return states
+    return state_universe.assemble(
+        timeleft=timeleft,
+        bgtleft=bgtleft,
+        history_features=history_features,
+    )

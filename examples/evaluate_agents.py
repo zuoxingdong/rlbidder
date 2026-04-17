@@ -11,16 +11,15 @@ import torch
 from rlbidder.agents import (  # noqa: E402
     BCBiddingAgent,
     BudgetPacerBiddingAgent,
-    ConstantBidAgent,
+    CBDBiddingAgent,
     CQLBiddingAgent,
     DTBiddingAgent,
-    FixedCPABiddingAgent,
+    FTRLBiddingAgent,
     GASBiddingAgent,
     GAVEBiddingAgent,
     IQLBiddingAgent,
     PIDBudgetPacerBiddingAgent,
-    PIDCPABiddingAgent,
-    StochasticCPABiddingAgent,
+    QGABiddingAgent,
     ValueScaledCPABiddingAgent,
 )
 from rlbidder.agents.get_baseline_agent_configs import get_baseline_agent_configs  # noqa: E402
@@ -28,9 +27,9 @@ from rlbidder.constants import (
     DEFAULT_NUM_EVAL_SEEDS,
     DEFAULT_SEED,
     MIN_REMAINING_BUDGET,
-    STATE_DIM,
 )
 from rlbidder.evaluation import (  # noqa: E402
+    OfflineCampaignEvaluator,
     OnlineCampaignEvaluator,
     ParallelOnlineCampaignEvaluator,
 )
@@ -53,19 +52,23 @@ class AgentConfig:
     model_dir: str = str(CURRENT_DIR / "checkpoints" / "iql")
     backbone_model_dir: str = str(CURRENT_DIR / "checkpoints" / "dt")
     checkpoint_file: str = "best.ckpt"
-    state_dim: int = STATE_DIM
     seed: int = DEFAULT_SEED
-    target_rtg: float = 1.0
+    target_rtg: float = 2.0     # DT-family (DT/GAVE/QGA/GAS): score-to-go in scaled units
+    target_return: float = 0.9  # CBD only: normalized trajectory return y(τ) ∈ [0, 1]
+    use_aligner: bool = False  # CBD only: enable Aligner (trajectory return model) for gradient refinement
+    return_model_path: str = str(CURRENT_DIR / "checkpoints" / "return_model" / "best.ckpt")
+    aligner_lambda: float = 0.5  # CBD Aligner gradient step size (paper default 0.1, tuned to 0.5 for our setup)
+    num_inference_steps: Optional[int] = None  # CBD only: override inference steps from checkpoint (FM Euler steps or DDIM steps)
 
 
 @dataclass
 class EvaluationConfig:
     """Configuration for the evaluation process"""
     data_dir: str = str(PROJECT_ROOT / "data")
-    evaluator_type: str = "ParallelOnlineCampaignEvaluator"  # Options: OnlineCampaignEvaluator, ParallelOnlineCampaignEvaluator
+    evaluator_type: str = "ParallelOnlineCampaignEvaluator"  # Options: OnlineCampaignEvaluator, ParallelOnlineCampaignEvaluator, OfflineCampaignEvaluator
     min_remaining_budget: float = MIN_REMAINING_BUDGET
     verbose: bool = True
-    delivery_period_indices: list[int] = field(default_factory=lambda: [7, 8])
+    delivery_period_indices: list[int] = field(default_factory=lambda: [14, 15, 16, 17, 18, 19, 20])
     budget_ratio: Optional[float] = 1.0
     cpa_ratio: Optional[float] = 1.0
     num_seeds: int = DEFAULT_NUM_EVAL_SEEDS
@@ -107,28 +110,24 @@ def create_agent_config(cfg: AgentConfig) -> tuple[type, str, dict[str, Any], di
         return (CQLBiddingAgent, name, {
             "model_dir": model_dir,
             "checkpoint_file": cfg.checkpoint_file,
-            "state_dim": cfg.state_dim,
         }, {})
     elif cfg.agent_class == "IQLBiddingAgent":
         name = cfg.name if cfg.name is not None else "IQL"
         return (IQLBiddingAgent, name, {
             "model_dir": model_dir,
             "checkpoint_file": cfg.checkpoint_file,
-            "state_dim": cfg.state_dim,
         }, {})
     elif cfg.agent_class == "BCBiddingAgent":
         name = cfg.name if cfg.name is not None else "BC"
         return (BCBiddingAgent, name, {
             "model_dir": model_dir,
             "checkpoint_file": cfg.checkpoint_file,
-            "state_dim": cfg.state_dim,
         }, {})
     elif cfg.agent_class == "DTBiddingAgent":
         name = cfg.name if cfg.name is not None else "DT"
         return (DTBiddingAgent, name, {
             "model_dir": model_dir,
             "checkpoint_file": cfg.checkpoint_file,
-            "state_dim": cfg.state_dim,
             "target_rtg": cfg.target_rtg,
         }, {})
     elif cfg.agent_class == "GAVEBiddingAgent":
@@ -136,7 +135,6 @@ def create_agent_config(cfg: AgentConfig) -> tuple[type, str, dict[str, Any], di
         return (GAVEBiddingAgent, name, {
             "model_dir": model_dir,
             "checkpoint_file": cfg.checkpoint_file,
-            "state_dim": cfg.state_dim,
             "target_rtg": cfg.target_rtg,
         }, {})
     elif cfg.agent_class == "GASBiddingAgent":
@@ -145,17 +143,20 @@ def create_agent_config(cfg: AgentConfig) -> tuple[type, str, dict[str, Any], di
             "model_dir": model_dir,
             "backbone_model_dir": cfg.backbone_model_dir,
             "checkpoint_file": cfg.checkpoint_file,
-            "state_dim": cfg.state_dim,
             "target_rtg": cfg.target_rtg,
         }, {})
-    elif cfg.agent_class == "FixedCPABiddingAgent":
-        name = cfg.name if cfg.name is not None else "FixedCPA"
-        return (FixedCPABiddingAgent, name, {}, {})
-    elif cfg.agent_class == "ConstantBidAgent":
-        name = cfg.name if cfg.name is not None else "ConstantBid"
-        return (ConstantBidAgent, name, {
-            "bid_fraction": 0.003,  # this has been tuned!
-        }, {})
+    elif cfg.agent_class == "CBDBiddingAgent":
+        name = cfg.name if cfg.name is not None else "CBD"
+        cbd_kwargs = {
+            "model_dir": model_dir,
+            "checkpoint_file": cfg.checkpoint_file,
+            "target_return": cfg.target_return,
+            "num_inference_steps": cfg.num_inference_steps,
+        }
+        if cfg.use_aligner:
+            cbd_kwargs["return_model_path"] = cfg.return_model_path
+            cbd_kwargs["aligner_lambda"] = cfg.aligner_lambda
+        return (CBDBiddingAgent, name, cbd_kwargs, {})
     elif cfg.agent_class == "ValueScaledCPABiddingAgent":
         return (
             ValueScaledCPABiddingAgent,
@@ -165,26 +166,16 @@ def create_agent_config(cfg: AgentConfig) -> tuple[type, str, dict[str, Any], di
             },
             {},
         )
-    elif cfg.agent_class == "StochasticCPABiddingAgent":
-        return (
-            StochasticCPABiddingAgent,
-            cfg.name if cfg.name is not None else "StochasticCPA",
-            {
-                "cpa_std_ratio": 0.01,
-                "seed": cfg.seed,
-            },
-            {},
-        )
     elif cfg.agent_class == "BudgetPacerBiddingAgent":
         return (
             BudgetPacerBiddingAgent,
             cfg.name if cfg.name is not None else "BudgetPacer",
             {
-                "low_spend_threshold": 0.77,
-                "high_spend_threshold": 1.62,
-                "increase_factor": 1.01,
-                "decrease_factor": 0.84,
-            }, 
+                "low_spend_threshold": 0.10,
+                "high_spend_threshold": 8.47,
+                "increase_factor": 1.05,
+                "decrease_factor": 0.594,
+            },
             {},
         )
     elif cfg.agent_class == "PIDBudgetPacerBiddingAgent":
@@ -192,25 +183,32 @@ def create_agent_config(cfg: AgentConfig) -> tuple[type, str, dict[str, Any], di
             PIDBudgetPacerBiddingAgent,
             cfg.name if cfg.name is not None else "PIDBudgetPacer",
             {
-                "pid_params": (0.01, 2.568e-06, 0.000128),
+                "pid_params": (0.00924, 3.69e-04, 0.0749),
             },
             {},
         )
-    elif cfg.agent_class == "PIDCPABiddingAgent":
+    elif cfg.agent_class == "FTRLBiddingAgent":
         return (
-            PIDCPABiddingAgent,
-            cfg.name if cfg.name is not None else "PIDCPA",
-            {
-                "pid_params": (0.004, 8.556e-06, 0.00373),
-            },
+            FTRLBiddingAgent,
+            cfg.name if cfg.name is not None else "FTRL",
+            {"eta": 0.016},
             {},
         )
+    elif cfg.agent_class == "QGABiddingAgent":
+        name = cfg.name if cfg.name is not None else "QGA"
+        return (QGABiddingAgent, name, {
+            "model_dir": model_dir,
+            "checkpoint_file": cfg.checkpoint_file,
+            "target_rtg": cfg.target_rtg,
+        }, {})
     else:
         raise ValueError(f"Unknown agent_class: {cfg.agent_class}")
 
 
-def create_evaluator(cfg: EvaluationConfig) -> OnlineCampaignEvaluator | ParallelOnlineCampaignEvaluator:
-    """Create the appropriate evaluator based on configuration"""
+def create_evaluator(
+    cfg: EvaluationConfig,
+) -> OnlineCampaignEvaluator | ParallelOnlineCampaignEvaluator | OfflineCampaignEvaluator:
+    """Create the appropriate evaluator based on configuration."""
     data_dir = Path(cfg.data_dir)
     
     if cfg.evaluator_type == "OnlineCampaignEvaluator":
@@ -229,6 +227,16 @@ def create_evaluator(cfg: EvaluationConfig) -> OnlineCampaignEvaluator | Paralle
             min_remaining_budget=cfg.min_remaining_budget,
             verbose=cfg.verbose,
         )
+    elif cfg.evaluator_type == "OfflineCampaignEvaluator":
+        return OfflineCampaignEvaluator(
+            data_dir=data_dir / "processed",
+            min_remaining_budget=cfg.min_remaining_budget,
+            delivery_period_indices=cfg.delivery_period_indices,
+            base_seed=cfg.base_seed,
+            num_seeds=cfg.num_seeds,
+            cache_dir=(Path(cfg.cache_dir) if cfg.cache_dir is not None else None),
+            verbose=cfg.verbose,
+        )
     else:
         raise ValueError(f"Unknown evaluator_type: {cfg.evaluator_type}")
 
@@ -244,11 +252,15 @@ def main(cfg: Config = Config()) -> None:
     
     # Create evaluator
     evaluator = create_evaluator(cfg.evaluation)
+    is_offline = cfg.evaluation.evaluator_type == "OfflineCampaignEvaluator"
     
     # Create agent and competitor configurations
     agent_config = create_agent_config(cfg.agent)
-    all_agent_configs = get_baseline_agent_configs(seed=cfg.evaluation.baseline_agents_seed)
-    logger.info("Loaded %s baseline competitor agents", len(all_agent_configs))
+    if not is_offline:
+        all_agent_configs = get_baseline_agent_configs(seed=cfg.evaluation.baseline_agents_seed)
+        logger.info("Loaded %s baseline competitor agents", len(all_agent_configs))
+    else:
+        logger.info("Offline mode: single-agent evaluation (no competitor agents)")
     
     # Generate seeds for reproducible evaluation
     seeds = generate_seeds(cfg.evaluation.base_seed, cfg.evaluation.num_seeds)
@@ -261,17 +273,24 @@ def main(cfg: Config = Config()) -> None:
     logger.info("Evaluating agent: %s", agent_config[1])
     
     try:
-        df_campaign_reports, df_agent_summaries, auction_histories, agents = evaluator.evaluate(
-            control_agent_configs=agent_config,
-            all_agent_configs=all_agent_configs,
-            delivery_period_indices=cfg.evaluation.delivery_period_indices,
-            budget_ratio=cfg.evaluation.budget_ratio,
-            cpa_ratio=cfg.evaluation.cpa_ratio,
-            seeds=seeds,
-            num_workers=cfg.evaluation.num_workers,
-            chunksize=cfg.evaluation.chunksize,
-            cache_dir=(Path(cfg.evaluation.cache_dir) if cfg.evaluation.cache_dir is not None else None),
-        )
+        if is_offline:
+            df_campaign_reports, df_agent_summaries, auction_histories, agents = evaluator.evaluate(
+                control_agent_configs=agent_config,
+                budget_ratio=cfg.evaluation.budget_ratio,
+                cpa_ratio=cfg.evaluation.cpa_ratio,
+            )
+        else:
+            df_campaign_reports, df_agent_summaries, auction_histories, agents = evaluator.evaluate(
+                control_agent_configs=agent_config,
+                all_agent_configs=all_agent_configs,
+                delivery_period_indices=cfg.evaluation.delivery_period_indices,
+                budget_ratio=cfg.evaluation.budget_ratio,
+                cpa_ratio=cfg.evaluation.cpa_ratio,
+                seeds=seeds,
+                num_workers=cfg.evaluation.num_workers,
+                chunksize=cfg.evaluation.chunksize,
+                cache_dir=(Path(cfg.evaluation.cache_dir) if cfg.evaluation.cache_dir is not None else None),
+            )
         
         # Construct output filename with key configuration details
         agent_name = agent_config[1]

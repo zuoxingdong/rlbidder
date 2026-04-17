@@ -5,9 +5,14 @@ from rlbidder.constants import (
     DEFAULT_NUM_EVAL_SEEDS,
     DEFAULT_SEED,
     NUM_TICKS,
-    STATE_DIM,
 )
-from rlbidder.utils import CustomValidationCallback, generate_seeds, log_distribution, regression_report
+from rlbidder.utils import (
+    CustomValidationCallback,
+    MultiObjectiveMonitorCallback,
+    _metric_to_float,
+    generate_seeds,
+    regression_report,
+)
 
 __version__ = "0.1.0"
 
@@ -24,12 +29,12 @@ __all__ = [
     "DEFAULT_SEED",
     "DEFAULT_NUM_EVAL_SEEDS",
     "NUM_TICKS",
-    "STATE_DIM",
     # utilities
     "generate_seeds",
     "regression_report",
-    "log_distribution",
+    "_metric_to_float",
     "CustomValidationCallback",
+    "MultiObjectiveMonitorCallback",
 ]
 
 

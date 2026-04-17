@@ -1,10 +1,11 @@
 from rlbidder.models import distributions, losses, networks, optim, transformers, utils
-from rlbidder.models.distributions import BiasedSoftplus, NormalHead, SafeTanhTransform, TanhNormal, BiasedSoftplusNormal
+from rlbidder.models.distributions import BiasedSoftplus, SafeTanhTransform, TanhNormal, BiasedSoftplusNormal
 from rlbidder.models.losses import HLGaussLoss
 from rlbidder.models.networks import (
     EnsembledQNetwork,
     HLGaussHead,
     LearnableScalar,
+    NormalHead,
     QNetwork,
     StochasticActor,
     ValueNetwork,
@@ -31,6 +32,7 @@ from rlbidder.models.utils import (
     grad_total_norm,
     extract_state_features,
 )
+from rlbidder.models.diffusion import CBDConfig, CBDDiffuser, InverseDynamicsModel
 
 __all__ = [
     # submodules
@@ -72,5 +74,8 @@ __all__ = [
     "masked_mean",
     "grad_total_norm",
     "extract_state_features",
+    "CBDConfig",
+    "CBDDiffuser",
+    "InverseDynamicsModel",
 ]
 

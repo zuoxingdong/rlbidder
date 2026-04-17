@@ -19,8 +19,8 @@ from rlbidder.constants import (
 )
 from rlbidder.envs.sampler import sample_pValues_and_conversions_scipy
 from rlbidder.envs.simulator import AuctionSimulator
-from rlbidder.evaluation.history import StepwiseAuctionHistory
-from rlbidder.evaluation.utils import evaluate_score_with_constraint_penalty
+from rlbidder.evaluation.history import StepwiseAuctionHistory, compute_terminal_pacing_penalty
+from rlbidder.evaluation.utils import compute_action_jump_metrics, evaluate_score_with_constraint_penalty
 from rlbidder.utils import generate_seeds
 
 logger = logging.getLogger(__name__)
@@ -42,8 +42,8 @@ def load_delivery_period_auction_data(
     logger.debug("Calculating number of advertisers and timesteps...")
     num_advertisers, num_timesteps = (
         lf.select(
-            pl.col("advertiserNumber").approx_n_unique(),
-            pl.col("timeStepIndex").approx_n_unique(),
+            pl.col("advertiserNumber").n_unique(),
+            pl.col("timeStepIndex").n_unique(),
         )
         .collect()
         .to_numpy()
@@ -151,15 +151,17 @@ def simulate_multi_agent_campaign(
         for agent in agents:
             remaining_budget[agent.adv_indicies] = agent.remaining_budget
 
-        # Create a bids array with the shape (num_pv, num_advertisers)
+        # Agents return alpha; compute bids = alpha * pValues
         bids = np.zeros_like(p_values)
         for agent in agents:
-            bids[:, agent.adv_indicies] = agent.bidding(
+            adv = agent.adv_indicies
+            alpha = agent.bidding(
                 timeStepIndex=timeStep_index,
-                pValues=p_values[:, agent.adv_indicies],
-                pValueSigmas=p_value_sigmas[:, agent.adv_indicies],
+                pValues=p_values[:, adv],
+                pValueSigmas=p_value_sigmas[:, adv],
                 auction_history=auction_history,
             )
+            bids[:, adv] = alpha * p_values[:, adv]
 
         # Mask bids for agents with low remaining budget
         bids = simulator.zero_bids_for_low_budget(bids, remaining_budget)
@@ -201,6 +203,22 @@ def simulate_multi_agent_campaign(
         beta=2,
     )
 
+    # Pacing penalty per advertiser
+    pacing_penalties = np.ones(num_advertisers)
+    for agent in agents:
+        indices = agent.adv_indicies
+        budget_spent_ratio = (agent.budget - agent.remaining_budget) / agent.budget
+        timeleft_at_terminal = np.where(
+            budget_spent_ratio >= 1.0,
+            1.0 - (auction_history.steps_added - 1) / max(num_timesteps - 1, 1),
+            0.0,
+        )
+        pacing_penalties[indices] = compute_terminal_pacing_penalty(
+            budget_spent_ratio=budget_spent_ratio,
+            timeleft_at_terminal=timeleft_at_terminal,
+        )
+    pacing_scores = total_conversions * pacing_penalties
+
     # Campaign performance summary
     df_campaign_report = pl.DataFrame({
         "period": [period],
@@ -223,6 +241,7 @@ def simulate_multi_agent_campaign(
         indices = agent.adv_indicies
         budget_spent_ratio = (agent.budget - agent.remaining_budget) / agent.budget
         cpa_exceed_ratio = (realized_cpa[indices] - cpa_constraints[indices]) / (cpa_constraints[indices] + 1e-10)
+        action_jump_metrics = compute_action_jump_metrics(auction_history.avg_alphas[: len(auction_history)], indices)
         agent_summary.append({
             "period": period,
             "rotate_index": rotate_index,
@@ -230,11 +249,14 @@ def simulate_multi_agent_campaign(
             "agent_name": agent.name,
             "advertiser_indices": indices.tolist(),
             "score_list": scores[indices].tolist(),
+            "pacing_score_list": pacing_scores[indices].tolist(),
+            "pacing_penalty_list": pacing_penalties[indices].tolist(),
             "conversion_list": total_conversions[indices].tolist(),
             "realized_cpa_list": realized_cpa[indices].tolist(),
             "cpa_constraint_list": cpa_constraints[indices].tolist(),
             "cpa_exceed_ratio_list": cpa_exceed_ratio.tolist(),
             "budget_spent_ratio_list": budget_spent_ratio.tolist(),
+            **action_jump_metrics,
         })
 
     df_agent_summary = pl.DataFrame(agent_summary)

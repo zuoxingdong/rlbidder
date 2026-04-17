@@ -5,14 +5,11 @@ from typing import Any
 
 import lightning as L
 import numpy as np
-import polars as pl
 import torch
 import torch.optim as optim
 
 from rlbidder.agents.base import BaseBiddingAgent
-from rlbidder.agents.get_baseline_agent_configs import get_baseline_agent_configs
-from rlbidder.constants import DEFAULT_SEED, NUM_TICKS
-from rlbidder.evaluation import summarize_agent_scores
+from rlbidder.agents.logging_mixin import TrainingLogMixin
 from rlbidder.models.distributions import BiasedSoftplusNormal
 from rlbidder.models.networks import (
     EnsembledQNetwork,
@@ -25,15 +22,17 @@ from rlbidder.models.optim import (
     clip_grad_norm_fast,
     fix_global_step_for_multi_optimizers,
 )
+from rlbidder.constants import NUM_TICKS
 from rlbidder.models.utils import extract_state_features, grad_total_norm
-from rlbidder.utils import log_distribution, regression_report
+from rlbidder.state_universe.universe import StateUniverse
+from rlbidder.state_universe.specs import get_state_spec
 
 
-class CQLModel(L.LightningModule):
+class CQLModel(TrainingLogMixin, L.LightningModule):
     def __init__(
         self,
-        state_dim: int,
-        action_dim: int,
+        state_dim: int | None = None,
+        action_dim: int = 1,
         gamma: float = 0.99,
         tau: float = 0.005,
         reward_scale: float = 1.0,
@@ -47,8 +46,7 @@ class CQLModel(L.LightningModule):
         hlg_q_vmax: float = 20.0,
         hlg_q_sigma_to_bin_width_ratio: float = 0.75,
         hlg_q_prior_scale: float = 40.9,
-        lr_actor: float = 3e-4,
-        lr_critic: float = 3e-4,
+        lr: float = 3e-4,
         use_actor_scheduler: bool = True,
         temperature: float = 1.0,
         cql_alpha: float = 0.01,
@@ -60,29 +58,32 @@ class CQLModel(L.LightningModule):
         enable_q_normalization: bool = True,
         mean_l2_coeff: float = 0.00001,  # Coefficient on E[mean^2] regularizer
         std_l2_coeff: float = 0.0001,   # Coefficient on E[std^2] regularizer
+        std_softplus_bias: float = 1.38,
         ood_uniform_min: float = 0.0,  # OOD uniform min (BiasedSoftplusNormal -> positive actions)
         ood_uniform_max: float = 100.0, # OOD uniform max
-        actor_grad_clip_norm: float = 1.0,
-        critic_grad_clip_norm: float = 1.0,
+        grad_clip_norm: float = 1.0,
         val_metric: str = "mean_score",
+        state_spec_name: str = "auctionnet_16",
+        reweight_w: float = 0.005,
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
+        spec = get_state_spec(state_spec_name)
+        self.state_universe = StateUniverse(spec)
+        active_dim = state_dim if state_dim is not None else self.state_universe.active_dim
 
         # Initialize networks
         self.actor = StochasticActor(
-            state_dim=state_dim,
+            state_dim=active_dim,
             action_dim=action_dim,
             hidden_sizes=actor_hidden_sizes,
+            std_softplus_bias=std_softplus_bias,
             std_softplus_min=1e-2,
-            std_softplus_bias=0.1,
-            std_min=1e-2,
-            std_max=1.0,
         )
         self.actor.init_weights()
         # Distributional critic with HLGauss
         self.qf = EnsembledQNetwork(
-            state_dim=state_dim,
+            state_dim=active_dim,
             action_dim=action_dim,
             num_models=num_models,
             hidden_sizes=critic_hidden_sizes,
@@ -125,14 +126,14 @@ class CQLModel(L.LightningModule):
     def configure_optimizers(self) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
         opt_actor = optim.AdamW(
             self.actor.parameters(),
-            lr=self.hparams.lr_actor,
+            lr=self.hparams.lr,
             betas=(0.9, 0.95),
             weight_decay=0.0,
             fused=True,  # Use fused AdamW for more efficient training
         )
         opt_alpha = optim.AdamW(
             self.alpha.parameters(),
-            lr=self.hparams.lr_actor,
+            lr=self.hparams.lr,
             betas=(0.9, 0.95),
             weight_decay=0.0,
             fused=True,
@@ -143,20 +144,20 @@ class CQLModel(L.LightningModule):
             optimizer=opt_actor,
             warmup_epochs=0,  # No warmup for actor
             max_epochs=self.trainer.max_steps,
-            warmup_start_lr=self.hparams.lr_actor,
+            warmup_start_lr=self.hparams.lr,
             eta_min=1e-6,  # Minimum learning rate  # Align with IQL to avoid too-low LR
             last_epoch=-1,
         )
         opt_qf = optim.AdamW(
             self.qf.parameters(),
-            lr=self.hparams.lr_critic,
+            lr=self.hparams.lr,
             betas=(0.9, 0.95),
             weight_decay=0.0,
             fused=True,  # Use fused AdamW for more efficient training
         )
         opt_alpha_prime = optim.AdamW(
             self.alpha_prime.parameters(),
-            lr=self.hparams.lr_critic,
+            lr=self.hparams.lr,
             betas=(0.9, 0.95),
             weight_decay=0.0,
             fused=True,
@@ -218,7 +219,6 @@ class CQLModel(L.LightningModule):
         mean_l2_loss = self.hparams.mean_l2_coeff * (mean ** 2).mean()
         std_l2_loss = self.hparams.std_l2_coeff * (std ** 2).mean()
 
-        # Total actor loss (no alpha loss)
         actor_total_loss = actor_loss + bc_loss + mean_l2_loss + std_l2_loss
 
         # Gradient norm diagnostics for collapse detection
@@ -235,20 +235,18 @@ class CQLModel(L.LightningModule):
         # HACK: avoid incorrect gradient accumulation with multiple optimizers
         for opt in self.optimizers():
             opt.zero_grad(set_to_none=True)
-        
-        # Update actor parameters
-        self.manual_backward(actor_total_loss)
+
+        # Single backward: actor and alpha params are disjoint
+        # (alpha detached in actor_loss; entropy detached in alpha_loss)
+        self.manual_backward(actor_total_loss + alpha_loss)
         actor_grad_norm = clip_grad_norm_fast(
             self.actor.parameters(),
-            max_norm=self.hparams.actor_grad_clip_norm,
+            max_norm=self.hparams.grad_clip_norm,
             foreach=True,
         )
         opt_actor.step()
-        
-        # Update alpha parameters separately
-        self.manual_backward(alpha_loss)
         opt_alpha.step()
-        
+
         # Step actor LR scheduler if enabled
         if self.hparams.use_actor_scheduler:
             sch_actor.step()
@@ -415,7 +413,7 @@ class CQLModel(L.LightningModule):
         self.manual_backward(qf_total_loss)
         critic_grad_norm = clip_grad_norm_fast(
             self.qf.parameters(),
-            max_norm=self.hparams.critic_grad_clip_norm,
+            max_norm=self.hparams.grad_clip_norm,
             foreach=True,
         )
         opt_qf.step()
@@ -449,14 +447,12 @@ class CQLModel(L.LightningModule):
         # Fix global step tracking for multiple optimizers
         fix_global_step_for_multi_optimizers(self.trainer, opt_alpha, opt_qf, opt_alpha_prime)
 
-        states, actions, rewards, next_states, dones, cpa_compliance_ratios = batch
-        # CPA-penalty reward shaping
-        penalty = torch.where(
-            cpa_compliance_ratios > 0,
-            (cpa_compliance_ratios.clip(0, 1) ** self.hparams.cpa_penalty_beta),
-            1,
-        )
-        rewards = rewards * penalty
+        states, actions, rewards, next_states, dones, cpa_compliance_ratios, pacing_compliance_ratios, time_step_indices, costs = batch
+        states = self.state_universe.process_training(states)
+        next_states = self.state_universe.process_training(next_states)
+        # Additive per-step ROI bonus: r̃_t = r_t + w · clip(r_t / (cost_t/budget), 0, 1)
+        cpa_term = (rewards / (costs + 1e-8)).clamp(0.0, 1.0)
+        rewards = rewards + self.hparams.reweight_w * cpa_term
         # Scale rewards
         rewards = rewards * self.hparams.reward_scale + self.hparams.reward_bias
 
@@ -505,53 +501,31 @@ class CQLModel(L.LightningModule):
                 "train/entropy": actor_extra_info["entropy"].mean(),
                 "train/temp_error": actor_extra_info["temp_error"].mean(),
                 "train/actor_lr": float(opt_actor.param_groups[0]["lr"]),
+                "global_step": self.global_step,
             },
             **log_args,
         )
 
-        # heavy logs only every log_every_n_steps on rank 0 and when scalers are available
-        if (
-            self.trainer.is_global_zero
-            and (self.global_step % self.trainer.log_every_n_steps == 0)
-            and (self.scalers is not None)
-        ):
+        if self._should_log_heavy():
             with torch.no_grad():
-                target_actions_raw = self.scalers["action_scaler"].inverse_transform(
-                    actions.detach().cpu().numpy()
+                self.log_raw_action_stats(
+                    actions.detach().float().cpu().numpy(),
+                    actor_extra_info["pi_actions"].detach().float().cpu().numpy(),
+                    log_args,
                 )
-                pred_actions_raw = self.scalers["action_scaler"].inverse_transform(
-                    actor_extra_info["pi_actions"].detach().cpu().numpy()
+                target_raw = self.scalers["action_scaler"].inverse_transform(actions.detach().float().cpu().numpy())
+                pred_raw = self.scalers["action_scaler"].inverse_transform(
+                    actor_extra_info["pi_actions"].detach().float().cpu().numpy()
                 )
-                raw_action_diff = target_actions_raw - pred_actions_raw
-
-                # Regression report for raw action predictions
-                self.log_dict(
-                    regression_report(
-                        y_true=target_actions_raw,
-                        y_pred=pred_actions_raw,
-                        prefix="train/raw_action/",
-                    ),
-                    **log_args,
-                )
-
-                # Aggregate heavy scalar logs
                 log_dict = {
-                    "train/target_actions_raw/mean": float(target_actions_raw.mean()),
-                    "train/target_actions_raw/std": float(target_actions_raw.std()),
-                    "train/pred_actions_raw/mean": float(pred_actions_raw.mean()),
-                    "train/pred_actions_raw/std": float(pred_actions_raw.std()),
-                    "train/raw_action_diff/mean": float(raw_action_diff.mean()),
+                    "train/raw_action_diff/mean": float((target_raw - pred_raw).mean()),
                     "train/td_targets/mean": float(critic_extra_info["td_targets"].mean()),
                     "train/td_targets/std": float(critic_extra_info["td_targets"].std()),
                     "train/td_edge_hi": float(
-                        (critic_extra_info["td_targets"] >= self.qf.hlg_loss.vmax)
-                        .float()
-                        .mean()
+                        (critic_extra_info["td_targets"] >= self.qf.hlg_loss.vmax).float().mean()
                     ),
                     "train/td_edge_lo": float(
-                        (critic_extra_info["td_targets"] <= self.qf.hlg_loss.vmin)
-                        .float()
-                        .mean()
+                        (critic_extra_info["td_targets"] <= self.qf.hlg_loss.vmin).float().mean()
                     ),
                     "train/target_q/mean": float(critic_extra_info["target_q"].mean()),
                     "train/target_q/std": float(critic_extra_info["target_q"].std()),
@@ -567,88 +541,15 @@ class CQLModel(L.LightningModule):
                         log_dict[f"train/{key}"] = float(actor_extra_info[key])
                 self.log_dict(log_dict, **log_args)
 
-                # Distribution logging with contexts
-                distributions = [
-                    ("critic", "qf_values", critic_extra_info["qf_values"].detach().cpu().numpy()),
-                    ("critic", "target_q", critic_extra_info["target_q"].detach().cpu().numpy()),
-                    ("critic", "cql_qs_ood", critic_extra_info["cql_qs_ood"].detach().cpu().numpy()),
-                    ("critic", "cql_cat_qs", critic_extra_info["cql_cat_qs"].detach().cpu().numpy()),
-                    ("actor", "pi_actions", actor_extra_info["pi_actions"].detach().cpu().numpy()),
-                    ("actor", "pi_logprobs", actor_extra_info["pi_logprobs"].detach().cpu().numpy()),
-                    ("actor", "bc_logprob", actor_extra_info["bc_logprob"].detach().cpu().numpy()),
-                    ("actor", "pred_actions_raw", pred_actions_raw),
-                    ("actor", "raw_action_diff", raw_action_diff),
-                ]
-                for name, group, data in distributions:
-                    log_distribution(
-                        logger=self.logger,
-                        data=data,
-                        name=name,
-                        step=self.global_step,
-                        context={"group": group},
-                        percentile_range=(5, 95),
-                    )
+        # No return for manual optimization
+        return None
 
     def validation_step(self, batch: Any, batch_idx: int) -> None:
         # No-op: ensure validation loop runs so on_validation_epoch_end is called
         return None
 
     def on_validation_epoch_end(self) -> None:
-        # Evaluate via OnlineCampaignEvaluator on rank 0 and broadcast results
-        mean_returns = 0.0
-        mean_score = 0.0
-        mean_budget_spent_ratio = 0.0
-
-        if self.trainer.is_global_zero:
-            agent_config = (
-                CQLBiddingAgent,
-                "CQL",
-                {
-                    "model": self,
-                    "state_dim": self.hparams.state_dim,
-                },
-                {},
-            )
-            all_agent_configs = get_baseline_agent_configs(seed=DEFAULT_SEED)
-
-            with torch.inference_mode():
-                (
-                    df_campaign_reports,
-                    df_agent_summaries,
-                    auction_histories,
-                    agents,
-                ) = self.trainer.datamodule.evaluator.evaluate(
-                    control_agent_configs=agent_config,
-                    all_agent_configs=all_agent_configs,
-                    budget_ratio=1.0,
-                    cpa_ratio=1.0,
-                )
-                df_val = (
-                    summarize_agent_scores(df_agent_summaries, use_best_advertiser=False)
-                    .filter(pl.col("agent_name") == "CQL")
-                )
-                mean_returns = float(df_val.select("mean_returns").item())
-                mean_score = float(df_val.select("mean_score").item())
-                mean_budget_spent_ratio = float(df_val.select("mean_budget_spent_ratio").item())
-
-        vals = torch.tensor(
-            [mean_returns, mean_score, mean_budget_spent_ratio], dtype=torch.float32, device=self.device
-        )
-        if torch.distributed.is_available() and torch.distributed.is_initialized():
-            vals = self.trainer.strategy.broadcast(vals, src=0)
-        mean_returns, mean_score, mean_budget_spent_ratio = [float(x) for x in vals.tolist()]
-
-        self.log_dict(
-            {
-                "val/mean_returns": mean_returns,
-                "val/mean_score": mean_score,
-                "val/mean_budget_spent_ratio": mean_budget_spent_ratio,
-            },
-            on_step=False,
-            on_epoch=True,
-            prog_bar=True,
-            logger=True,
-        )
+        self.log_validation_metrics(CQLBiddingAgent, "CQL", {"model": self})
         
     @torch.inference_mode()
     def predict(self, state: np.ndarray) -> np.ndarray:
@@ -658,9 +559,8 @@ class CQLModel(L.LightningModule):
         if state.ndim != 2:
             raise ValueError(f"Expected state to be 2D, got {state.ndim}D.")
 
-        state = self.scalers["state_scaler"].transform(state)
-        state = torch.as_tensor(state, dtype=torch.float32, device=self.device)
-        mean, std = self.actor(state)
+        features = self.state_universe.process_inference(state, device=self.device)
+        mean, std = self.actor(features)
         action = (
             BiasedSoftplusNormal(mean, std).deterministic_sample
             .detach().cpu().numpy()
@@ -670,14 +570,20 @@ class CQLModel(L.LightningModule):
 
     def on_fit_start(self) -> None:
         self.scalers = self.trainer.datamodule.scalers
+        self.state_universe.attach_scaler(self.scalers["state_scaler"])
 
     def on_save_checkpoint(self, checkpoint: dict) -> None:
         if self.scalers is None:
             raise ValueError("Scalers missing: fit or assign scalers before training to enable checkpoint saving.")
         checkpoint["scalers"] = self.scalers
+        checkpoint["state_processor_meta"] = self.state_universe.get_metadata()
 
     def on_load_checkpoint(self, checkpoint: dict) -> None:
         self.scalers = checkpoint["scalers"]
+        meta = checkpoint.get("state_processor_meta")
+        if meta is not None:
+            self.state_universe = StateUniverse.from_metadata(meta)
+        self.state_universe.attach_scaler(self.scalers["state_scaler"])
 
 
 class CQLBiddingAgent(BaseBiddingAgent):
@@ -693,7 +599,6 @@ class CQLBiddingAgent(BaseBiddingAgent):
         name: str = "CQL",
         model_dir: str | Path | None = None,
         checkpoint_file: str = "best.ckpt",
-        state_dim: int | None = None,
         model: CQLModel | None = None,
     ) -> None:
         super().__init__(adv_indicies, budget, cpa, category, name)
@@ -708,8 +613,7 @@ class CQLBiddingAgent(BaseBiddingAgent):
             self.model = CQLModel.load_from_checkpoint(
                 Path(model_dir) / checkpoint_file,
                 map_location=device,
-                state_dim=state_dim,
-                action_dim=1,
+                weights_only=False,
             )
         self.model.eval()
 
@@ -741,10 +645,9 @@ class CQLBiddingAgent(BaseBiddingAgent):
             remaining_budget=self.remaining_budget,
             auction_history=auction_history,
             pValues=pValues,
+            state_universe=self.model.state_universe,
             total_ticks=NUM_TICKS,
         )
 
-        # Use model's predict for normalization and inference
         alpha = self.model.predict(states)
-        alpha = alpha[None, :].clip(min=0.0)
-        return alpha * pValues
+        return alpha[None, :].clip(min=0.0)

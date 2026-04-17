@@ -6,7 +6,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from rlbidder.models.distributions import NormalHead
+from rlbidder.models.distributions import BiasedSoftplus
 from rlbidder.models.losses import HLGaussLoss
 
 
@@ -59,6 +59,45 @@ def init_trunc_normal(
     # biases
     if isinstance(module, nn.Linear) and module.bias is not None:
         nn.init.zeros_(module.bias)
+
+
+class NormalHead(nn.Module):
+    """Linear head that outputs (mean, std) for a Normal distribution.
+
+    A single linear layer projects to ``out_features * 2``, then chunks into
+    mean (unbounded) and std logits.  Std is mapped via BiasedSoftplus
+    (TorchRL convention) — no upper clip, so gradients flow freely and
+    alpha/temperature drives entropy to target.
+
+    The linear layer is initialized with truncated-normal (std=0.01, 3-sigma cutoff)
+    so that at init mean ~ 0 and std ~ ``std_softplus_bias``.  No caller-side
+    init boilerplate is needed.
+
+    Args:
+        in_features: Input feature dimension.
+        out_features: Distribution dimension (typically action_dim).
+        std_softplus_bias: std output when logit = 0.  Set to the scaled-action
+            std from ``scale_transitions.py`` for a calibrated prior.
+        std_softplus_min: Additive lower floor after softplus.
+    """
+
+    _INIT_STD: float = 1e-2
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        std_softplus_bias: float = 1.38,
+        std_softplus_min: float = 0.01,
+    ) -> None:
+        super().__init__()
+        self.fc = nn.Linear(in_features, out_features * 2)
+        self.logits_to_std = BiasedSoftplus(bias=std_softplus_bias, min_val=std_softplus_min)
+        init_trunc_normal(self.fc, std=self._INIT_STD)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        mean, std_logits = self.fc(x).chunk(2, dim=-1)
+        return mean, self.logits_to_std(std_logits)
 
 
 class LearnableScalar(nn.Module):
@@ -114,13 +153,8 @@ class StochasticActor(nn.Module):
         state_dim: int,
         action_dim: int,
         hidden_sizes: list[int] = [256, 256, 256],
-        std_module: str = "sigmoid_range",
-        std_softplus_bias: float = 1.0,
+        std_softplus_bias: float = 1.38,
         std_softplus_min: float = 0.01,
-        std_min: float = 1e-4,
-        std_max: float = 1.0,
-        std_gain_init: float = 1.0,
-        std_trainable_gain: bool = False,
     ):
         super().__init__()
         self.observation_dim = state_dim
@@ -136,23 +170,17 @@ class StochasticActor(nn.Module):
             ]
         layers += [
             NormalHead(
-                hidden_sizes[-1], 
+                hidden_sizes[-1],
                 action_dim,
-                bias=True,
-                std_module=std_module,
                 std_softplus_bias=std_softplus_bias,
                 std_softplus_min=std_softplus_min,
-                std_min=std_min,
-                std_max=std_max,
-                std_gain_init=std_gain_init,
-                std_trainable_gain=std_trainable_gain,
             )
         ]
         self.actor = nn.Sequential(*layers)
         
     def init_weights(self) -> None:
         self.actor[:-1].apply(lambda m: init_trunc_normal(m, std=1.0))
-        self.actor[-1].apply(lambda m: init_trunc_normal(m, std=1e-2))  # small initial ranges of mean/std
+        # NormalHead inits itself (std=1e-2) — no action head init needed here
 
     def forward(
         self,

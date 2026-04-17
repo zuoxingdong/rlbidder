@@ -3,11 +3,14 @@
 # ============================================================================
 DEFAULT_SEED = 42
 DEFAULT_NUM_EVAL_SEEDS = 3
+DEFAULT_VAL_PERIODS: list[int] = [7, 8, 9, 10, 11, 12]
 
 # ============================================================================
-# Feature Configuration
+# Feature Configuration — derived from state_universe
 # ============================================================================
-NUM_TICKS = 48
+from rlbidder.state_universe.config import DEFAULT_CONFIG  # noqa: E402
+from rlbidder.state_universe.config import NUM_TICKS as NUM_TICKS  # noqa: E402
+
 CAMPAIGN_KEYS = [
     "deliveryPeriodIndex",
     "advertiserNumber",
@@ -15,28 +18,8 @@ CAMPAIGN_KEYS = [
     "budget",
     "CPAConstraint"
 ]
-STATE_COLS = [
-    "timeleft",
-    "bgtleft",
-    "avg_bid_all",
-    "avg_bid_last_3",
-    "avg_leastWinningCost_all",
-    "avg_pValue_all",
-    "avg_conversionAction_all",
-    "avg_xi_all",
-    "avg_leastWinningCost_last_3",
-    "avg_pValue_last_3",
-    "avg_conversionAction_last_3",
-    "avg_xi_last_3",
-    "pValue_mean",
-    "timeStepIndex_volume",
-    "last_3_timeStepIndexs_volume",
-    "historical_volume",
-]
-STATE_COLS_WITH_CPA_COMPLIANCE_RATIO = STATE_COLS + ["cpa_compliance_ratio"]
-STATE_DIM = len(STATE_COLS_WITH_CPA_COMPLIANCE_RATIO)  # 17
-HISTORY_FEATURE_DIM = 13  # from StepwiseAuctionHistory.get_state_features
-ROLLING_WINDOW_LAST_K = 3
+STATE_COLS = list(DEFAULT_CONFIG.all_columns)
+STATE_UNIVERSE_COLS = tuple(DEFAULT_CONFIG.all_columns)
 
 # ============================================================================
 # Auction Simulation Configuration
@@ -59,14 +42,22 @@ DONE_COL = "done"
 REWARD_DENSE_COL = "reward_dense"
 REWARD_SPARSE_COL = "reward_sparse"
 CPA_COMPLIANCE_RATIO_COL = "cpa_compliance_ratio"
+PACING_COMPLIANCE_RATIO_COL = "pacing_compliance_ratio"
 
 # =========================================================================
 # File naming conventions
 # =========================================================================
 TRAIN_FILE_PREFIX = "train-traj-"
+TICK_FILE_PREFIX = "tick-"
 RAW_TRAJ_FILE_GLOB = "autoBidding_aigb*.parquet"
 PERIOD_FILE_PREFIX = "period-"
 EVAL_FILE_PREFIX = "eval-"
 TRAIN_PERIOD_FILE_PREFIX = "train-period-"
 PROCESSED_SUBDIR = "processed"
 SCALED_TRANSITIONS_SUBDIR = "scaled_transitions"
+
+# ============================================================================
+# Reward and Penalty Configuration
+# ============================================================================
+DEFAULT_PACING_PENALTY_ALPHA = 2.0  # Power-law exponent for terminal pacing penalty: (1 - gap)^alpha
+DEFAULT_CPA_PENALTY_POWER = 2.0  # Power for CPA compliance penalty

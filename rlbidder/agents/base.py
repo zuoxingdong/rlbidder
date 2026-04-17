@@ -16,6 +16,7 @@ class BaseBiddingAgent(ABC):
         cpa: Sequence[float],
         category: Sequence[int],
         name: str = "Base",
+        initial_alpha: Sequence[float] | None = None,
     ) -> None:
         self.adv_indicies = np.array(adv_indicies, dtype=int)
         self.budget = np.array(budget, dtype=float)
@@ -29,6 +30,12 @@ class BaseBiddingAgent(ABC):
         self._original_budget = self.budget.copy()
         self._original_cpa = self.cpa.copy()
 
+        if initial_alpha is not None:
+            self.initial_alpha = np.array(initial_alpha, dtype=float)
+        else:
+            self.initial_alpha = self.cpa.copy()
+        self._original_initial_alpha = self.initial_alpha.copy()
+
     @abstractmethod
     def reset(
         self,
@@ -36,6 +43,7 @@ class BaseBiddingAgent(ABC):
         cpa: Sequence[float] | None = None,
         budget_ratio: float | None = None,
         cpa_ratio: float | None = None,
+        initial_alpha: Sequence[float] | None = None,
     ) -> None:
         """
         Reset the agent's state for a new episode or simulation.
@@ -52,6 +60,11 @@ class BaseBiddingAgent(ABC):
             self.budget = np.array(budget, dtype=float)
         if cpa is not None:
             self.cpa = np.array(cpa, dtype=float)
+
+        if initial_alpha is not None:
+            self.initial_alpha = np.array(initial_alpha, dtype=float)
+        else:
+            self.initial_alpha = self._original_initial_alpha.copy()
 
         # Apply ratios if provided
         if budget_ratio is not None:
@@ -74,8 +87,12 @@ class BaseBiddingAgent(ABC):
         pValueSigmas: np.ndarray,
         auction_history: StepwiseAuctionHistory,
     ) -> np.ndarray:
-        """
-        Decide on a bid amount for the current auction.
+        """Decide on a bid parameter (alpha) for the current auction.
+
+        Returns:
+            Alpha (bid parameter) of shape ``(1, num_advertisers)`` or
+            ``(num_impressions, num_advertisers)``.
+            Callers compute bids as ``alpha * pValues``.
         """
         raise NotImplementedError
 
